@@ -59,6 +59,14 @@ struct MoeTileDescriptor {
 static_assert(sizeof(MoeTileDescriptor) == 12,
               "MoE tile descriptors are 12 bytes on both sides");
 
+// The rows of the matmul an expert pass runs for `rows` live rows of a tile
+// of at most tile_rows (kernels/common/moe_expert_slab.h): the fewest of 8,
+// 16, 32 and tile_rows that hold them.
+inline uint32_t moe_matmul_rows(uint32_t rows, uint32_t tile_rows) {
+  const uint32_t matmul = rows <= 8 ? 8u : rows <= 16 ? 16u : rows <= 32 ? 32u : tile_rows;
+  return matmul < tile_rows ? matmul : tile_rows;
+}
+
 // The staged GGUF expert passes (kernels/shared/moe_gguf.metal) run an
 // expert's only tile of at most GGUF_COLUMN_ROWS live rows on the column tile
 // (metal/abi/Gguf.h), which reads those rows alone, and every other tile on
@@ -76,10 +84,36 @@ inline bool moe_column_tile(Tiles tiles, uint32_t t) {
 }
 
 // Whether Apple7/8's MMA expert passes (kernels/shared/moe_gguf_mma.metal) of `tile_rows`-row tiles run a projection
-// in `format` on the column tile of a moe_column_tile tile, rather than the 8-row MMA: Q2_0 in every pass, IQ2_XXS and
-// IQ2_S in the 8-row (decode) passes only. The kernels and the MoE test's expected tile kinds ask this.
+// in `format` on the column tile of a moe_column_tile tile, rather than the 8-row MMA: Q2_0 in every pass, IQ2_XXS,
+// IQ2_S, MLX affine 4-bit (group 64) and NVFP4 (either block size) in the 8-row (decode) passes only. The kernels and
+// the MoE test's expected tile kinds ask this. Affine 4-bit and NVFP4: an Inkling-2-Mini expert layer of one decode
+// row took 0.186 ms instead of 0.419 on an M1 Max (gguf-moe-benchmark inkling, NVFP4), where the 8-row MMA's padded
+// step and stage barrier bound a one-row tile.
+constexpr inline bool moe_mma_nvfp4_format(uint32_t format) {
+  return format == GGUF_FMT_NVFP4 || format == GGUF_FMT_NVFP464;
+}
+// Q5_K, Q8_0 and MXFP8: Inkling-2-Mini's coda experts (layers 20-23: Q5_K gate/up and Q8_0 down in unsloth's GGUF,
+// MXFP8 in mlx-community's 4-bit). Their one-row expert layer took 0.234 ms instead of 0.363 (Q5_K/Q8_0) and 0.254
+// instead of 0.367 (MXFP8) on the column tile with split gate/up on an M1 Max (gguf-moe-benchmark inkling).
+constexpr inline bool moe_mma_eight_bit_format(uint32_t format) {
+  return format == GGUF_FMT_Q5K || format == GGUF_FMT_Q80 || format == GGUF_FMT_MXFP8;
+}
 constexpr inline bool moe_mma_column_format(uint32_t format, uint32_t tile_rows) {
-  return format == GGUF_FMT_Q20 || (tile_rows == 8 && (format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2S));
+  return format == GGUF_FMT_Q20 || (tile_rows == 8 && (format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2S ||
+                                                       format == GGUF_FMT_AF4G64 || moe_mma_nvfp4_format(format) ||
+                                                       moe_mma_eight_bit_format(format)));
+}
+
+// Whether an Apple7/8 MMA gate/up pass of `tile_rows`-row tiles whose formats are all `format` runs its grid at
+// MOE_MMA_SPLIT times its column tiles (MoeGroupParams): the first of a tile's threadgroups runs its MMAs as before and
+// the others return, while a column tile's threadgroups take a part of its columns each, a lane's column over a part
+// of K beside the lanes that sum the other parts: MLX affine 4-bit and NVFP4 in the 8-row passes. Inkling-2-Mini's
+// gate/up tiles took 11.16 ms a 3-row decode cycle at 2 parts, 11.39 at 4 and 12.04 at 8 on an M1 Max; its down
+// pass took no gain from parts.
+#define MOE_MMA_SPLIT 2u
+constexpr inline bool moe_mma_split_format(uint32_t format, uint32_t tile_rows) {
+  return tile_rows == 8 && (format == GGUF_FMT_AF4G64 || moe_mma_nvfp4_format(format) ||
+                            moe_mma_eight_bit_format(format));
 }
 
 // The column tiles of the gate/up and down passes, whose grids the grouping
@@ -106,6 +140,10 @@ struct MoeGroupParams {
 
 static_assert(sizeof(MoeGroupParams) == 32,
               "MoE grouping parameters are 32 bytes on both sides");
+
+// The most rows of a narrow step (a verify block, ops::MoePlan::narrow),
+// whose gate/up pass reads its rows in place (MoeGgufGateUpParams).
+#define MOE_NARROW_ROWS 16u
 
 // What the grouping writes besides the tiles: their count, which every pass
 // over them reads first, the tiles of experts resident before the step's
@@ -238,7 +276,10 @@ static_assert(sizeof(MoeGatherInt8Params) == 16,
 // The gate and up passes in one (moe_expert_gguf_m<rows>_gate_up[_mixed]):
 // their sizes, expert count, floor and chunk slots, as MoeGgufExpertParams
 // holds them, and each pass's routed and shared formats. Gate reads
-// projection 0 and up projection 1 of the same chunk.
+// projection 0 and up projection 1 of the same chunk. A narrow step's pass
+// (ops::MoePlan::narrow) reads its input_rows rows in place, grouped row g
+// the row of route grouped_routes[g], route / routes_per_row; input_rows is
+// 0 for a pass that reads the grouped rows the gather wrote.
 struct MoeGgufGateUpParams {
   uint32_t input_size;
   uint32_t output_size; // per expert
@@ -250,10 +291,12 @@ struct MoeGgufGateUpParams {
   uint32_t floor_slots;
   uint32_t chunk_slots;
   uint32_t tiles; // MOE_TILES_*
+  uint32_t input_rows;
+  uint32_t routes_per_row;
 };
 
-static_assert(sizeof(MoeGgufGateUpParams) == 40,
-              "MoE GGUF gate/up parameters are 40 bytes on both sides");
+static_assert(sizeof(MoeGgufGateUpParams) == 48,
+              "MoE GGUF gate/up parameters are 48 bytes on both sides");
 
 // One projection (gate, up or down) of the experts a load writes into their
 // slots (moe_expert_load, model/ExpertStore.cpp): rows x columns in `format`,

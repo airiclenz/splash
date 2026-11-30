@@ -6,6 +6,11 @@ HOST_BYTE_METRICS = ("splash_host_headroom_bytes", "splash_host_available_bytes"
 SYSTEM_PRESSURE_METRIC = "splash_system_memory_pressure"
 
 
+def samples(text):
+    """The sample lines of a rendering, without its HELP and TYPE lines."""
+    return [line for line in text.splitlines() if not line.startswith("#")]
+
+
 def governor_status(**fields):
     return {"memory_governor": fields}
 
@@ -89,51 +94,84 @@ FIXTURE_STATUS = {
 }
 
 # The rendering of FIXTURE_STATUS before the metric table became a module
-# constant: the output must stay byte-identical.
+# constant, with each metric under its `# TYPE` line since 1.7.4: the output
+# must stay byte-identical.
 FIXTURE_RENDERING = """\
 # HELP splash_info Splash runtime metrics.
 # TYPE splash_info gauge
 splash_info{runtime="native"} 1
+# TYPE splash_memory_pressure gauge
 splash_memory_pressure{state="normal"} 0
 splash_memory_pressure{state="warning"} 1
 splash_memory_pressure{state="critical"} 0
+# TYPE splash_system_memory_pressure gauge
 splash_system_memory_pressure{state="normal"} 1
 splash_system_memory_pressure{state="warning"} 0
 splash_system_memory_pressure{state="critical"} 0
+# TYPE splash_thermal_state gauge
 splash_thermal_state{state="nominal"} 0
 splash_thermal_state{state="fair"} 0
 splash_thermal_state{state="serious"} 0
 splash_thermal_state{state="critical"} 0
+# TYPE splash_disk_writes_gated gauge
 splash_disk_writes_gated{state="no"} 0
 splash_disk_writes_gated{state="budget"} 0
 splash_disk_writes_gated{state="closed"} 0
+# TYPE splash_scheduler_decode_b1_total counter
 splash_scheduler_decode_b1_total 10
+# TYPE splash_scheduler_decode_b2_total counter
 splash_scheduler_decode_b2_total 5
+# TYPE splash_scheduler_decode_b4_total counter
 splash_scheduler_decode_b4_total 1
+# TYPE splash_ready gauge
 splash_ready 1
+# TYPE splash_metal_healthy gauge
 splash_metal_healthy 1
+# TYPE splash_transport_pending gauge
 splash_transport_pending 2
+# TYPE splash_frontend_active gauge
 splash_frontend_active 1
+# TYPE splash_frontend_waiting gauge
 splash_frontend_waiting 0
+# TYPE splash_requests_submitted_total counter
 splash_requests_submitted_total 40
+# TYPE splash_requests_completed_total counter
 splash_requests_completed_total 37
+# TYPE splash_requests_cancelled_total counter
 splash_requests_cancelled_total 2
+# TYPE splash_requests_failed_total counter
 splash_requests_failed_total 1
+# TYPE splash_scheduler_queued gauge
 splash_scheduler_queued 3
+# TYPE splash_cache_resource_replay_tokens_total counter
 splash_cache_resource_replay_tokens_total 4096
+# TYPE splash_scheduler_decoding gauge
 splash_scheduler_decoding 2
+# TYPE splash_kv_free_allocated_pages gauge
 splash_kv_free_allocated_pages 512
+# TYPE splash_state_entries gauge
 splash_state_entries 4
+# TYPE splash_state_pinned gauge
 splash_state_pinned 0
+# TYPE splash_cache_hits_total counter
 splash_cache_hits_total 12
+# TYPE splash_memory_limit_bytes gauge
 splash_memory_limit_bytes 34359738368
+# TYPE splash_memory_headroom_bytes gauge
 splash_memory_headroom_bytes 2147483648
+# TYPE splash_ttft_p50_milliseconds gauge
 splash_ttft_p50_milliseconds 120.25
+# TYPE splash_ttft_p95_milliseconds gauge
 splash_ttft_p95_milliseconds 480.0
+# TYPE splash_decode_tokens_per_second gauge
 splash_decode_tokens_per_second 55.5
+# TYPE splash_response_store_entries gauge
 splash_response_store_entries 6
+# TYPE splash_response_store_bytes gauge
 splash_response_store_bytes 2048
+# TYPE splash_host_headroom_bytes gauge
 splash_host_headroom_bytes 1073741824
+# TYPE splash_host_available_bytes gauge
 splash_host_available_bytes 8589934592
 """
 
@@ -161,15 +199,17 @@ class DraftStateResetMetricsTests(unittest.TestCase):
 
 class DecodeSuspensionMetricsTests(unittest.TestCase):
     def test_decode_suspension_counters_render_after_replay_tokens(self):
-        lines = prometheus_metrics(
-            {
-                "cache": {
-                    "resource_replay_tokens": 4096,
-                    "resource_decode_suspensions": 2,
-                    "resource_decode_replay_tokens": 3072,
+        lines = samples(
+            prometheus_metrics(
+                {
+                    "cache": {
+                        "resource_replay_tokens": 4096,
+                        "resource_decode_suspensions": 2,
+                        "resource_decode_replay_tokens": 3072,
+                    }
                 }
-            }
-        ).splitlines()
+            )
+        )
 
         start = lines.index("splash_cache_resource_replay_tokens_total 4096")
         self.assertEqual(
@@ -181,15 +221,17 @@ class DecodeSuspensionMetricsTests(unittest.TestCase):
         )
 
     def test_resume_counters_render_after_decode_replay_tokens(self):
-        lines = prometheus_metrics(
-            {
-                "cache": {
-                    "resource_decode_replay_tokens": 3072,
-                    "resource_resume_restored_tokens": 8192,
-                    "resource_resume_state_evictions": 1,
+        lines = samples(
+            prometheus_metrics(
+                {
+                    "cache": {
+                        "resource_decode_replay_tokens": 3072,
+                        "resource_resume_restored_tokens": 8192,
+                        "resource_resume_state_evictions": 1,
+                    }
                 }
-            }
-        ).splitlines()
+            )
+        )
 
         start = lines.index("splash_cache_resource_decode_replay_tokens_total 3072")
         self.assertEqual(
@@ -201,14 +243,16 @@ class DecodeSuspensionMetricsTests(unittest.TestCase):
         )
 
     def test_queued_prefix_evictions_render_after_resume_state_evictions(self):
-        lines = prometheus_metrics(
-            {
-                "cache": {
-                    "resource_resume_state_evictions": 1,
-                    "resource_queued_prefix_evictions": 2,
+        lines = samples(
+            prometheus_metrics(
+                {
+                    "cache": {
+                        "resource_resume_state_evictions": 1,
+                        "resource_queued_prefix_evictions": 2,
+                    }
                 }
-            }
-        ).splitlines()
+            )
+        )
 
         start = lines.index("splash_cache_resource_resume_state_evictions_total 1")
         self.assertEqual(
@@ -217,15 +261,17 @@ class DecodeSuspensionMetricsTests(unittest.TestCase):
         )
 
     def test_queued_depth_loss_renders_after_queued_prefix_evictions(self):
-        lines = prometheus_metrics(
-            {
-                "cache": {
-                    "resource_queued_prefix_evictions": 2,
-                    "resource_queued_depth_losses": 1,
-                    "resource_queued_depth_lost_tokens": 64,
+        lines = samples(
+            prometheus_metrics(
+                {
+                    "cache": {
+                        "resource_queued_prefix_evictions": 2,
+                        "resource_queued_depth_losses": 1,
+                        "resource_queued_depth_lost_tokens": 64,
+                    }
                 }
-            }
-        ).splitlines()
+            )
+        )
 
         start = lines.index("splash_cache_resource_queued_prefix_evictions_total 2")
         self.assertEqual(
@@ -237,19 +283,21 @@ class DecodeSuspensionMetricsTests(unittest.TestCase):
         )
 
     def test_prefill_split_renders_after_prefill_rate(self):
-        lines = prometheus_metrics(
-            {
-                "metrics": {
-                    "prefill_tokens_per_second": 2500,
-                    "prefill_cold_tokens": 3000,
-                    "prefill_cold_wall_ms": 1500,
-                    "prefill_cold_tokens_per_second": 2000,
-                    "prefill_cached_tokens": 1096,
-                    "prefill_cached_wall_ms": 274,
-                    "prefill_cached_tokens_per_second": 4000,
+        lines = samples(
+            prometheus_metrics(
+                {
+                    "metrics": {
+                        "prefill_tokens_per_second": 2500,
+                        "prefill_cold_tokens": 3000,
+                        "prefill_cold_wall_ms": 1500,
+                        "prefill_cold_tokens_per_second": 2000,
+                        "prefill_cached_tokens": 1096,
+                        "prefill_cached_wall_ms": 274,
+                        "prefill_cached_tokens_per_second": 4000,
+                    }
                 }
-            }
-        ).splitlines()
+            )
+        )
 
         start = lines.index("splash_prefill_tokens_per_second 2500")
         self.assertEqual(
@@ -371,7 +419,11 @@ class DeniedReservationCauseMetricsTests(unittest.TestCase):
             )
         ).splitlines()
 
-        total_lines = [line for line in lines if DENIED_TOTAL_METRIC in line]
+        total_lines = [
+            line
+            for line in lines
+            if DENIED_TOTAL_METRIC in line and not line.startswith("# TYPE ")
+        ]
         by_cause = [line for line in lines if DENIED_BY_CAUSE_METRIC in line]
         self.assertEqual(total_lines, [f"{DENIED_TOTAL_METRIC} 5"])
         self.assertEqual(len(by_cause), 4)
