@@ -1,7 +1,9 @@
 #include "TestChecks.hpp"
 #include "metal/abi/HyperConnection.h"
+#include "model/StepCosts.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
+#include "ops/MessageGate.hpp"
 #include "TestFamilies.hpp"
 
 #include <algorithm>
@@ -10,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -134,11 +137,6 @@ void baselinePlans() {
         covers(stride, scaled.workspace(), 1, attentionFields);
       }
     }
-    for (auto shape : draftShapes) {
-      const auto stride = plans.draftAttentionWorkspacePerLane(shape);
-      for (uint32_t lanes = 1; lanes <= 4; ++lanes)
-        covers(stride, plans.draftAttention(shape, lanes).workspace(), lanes, draftFields);
-    }
     for (auto shape : moeShapes) {
       // A bound holds the plan of every step up to its rows: a decode step's
       // and a prompt chunk's.
@@ -158,6 +156,113 @@ void baselinePlans() {
                                                                                             : 8U),
                 "MoE decode baseline changed");
       }
+    }
+  }
+}
+
+void draftAttentionPlans() {
+  for (uint32_t family : {7U, 8U, 9U, 10U, 11U}) {
+    const ExecutionPlans plans(device(family), Int8Activations::On);
+    const bool small = family < 9;
+    const auto tile = small ? DraftAttentionTile::K64 : DraftAttentionTile::K128;
+    const uint32_t mostSplits = small ? 32 : 16;
+    const std::string_view pipeline = small ? "draft_attention_bf16_split_k64" : "draft_attention_bf16_split";
+    require(static_cast<uint32_t>(tile) == (small ? 64U : 128U) && DraftAttention::maximumSplits(tile) == mostSplits,
+            "the draft's ring tile or split limit changed");
+    for (auto shape : draftShapes) {
+      const auto stride = plans.draftAttentionWorkspacePerLane(shape);
+      for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+        const auto plan = plans.draftAttention(shape, lanes);
+        require(plan.tile() == tile && plan.splitPipeline() == pipeline && plan.splits() == 4,
+                "a draft decode took the wrong split tile or count for its GPU");
+        const auto workspace = plan.workspace();
+        covers(stride, workspace, lanes, draftFields);
+        require(workspace.groupedQueriesBytes == uint64_t{lanes} * (65536 + 8 * 4 * 16640),
+                "a draft decode changed its grouped queries or partials");
+      }
+      const auto bounded = DraftAttention::plan(shape, 1, mostSplits, tile);
+      require(bounded.workspace().groupedQueriesBytes == 65536 + uint64_t{mostSplits} * 8 * 16640,
+              "the draft workspace does not hold its maximum split count");
+      for (const uint32_t splits : {0U, mostSplits + 1})
+        rejects([&] { (void)DraftAttention::plan(shape, 1, splits, tile); },
+                "a draft attention plan splits a ring into 1 to its tiles", "an impossible split count was accepted");
+    }
+  }
+}
+
+void inklingDecodeClasses() {
+  const model::Inkling2LoopLayout inkling;
+  const auto moe = std::pair{inkling.moeBlockShape(), kRouterFormat};
+  kv::Layout layout = inkling.kvLayout();
+  const DecodeRowKernels kernels{true, true, true, kv::Format::Int8};
+  for (uint32_t family : {7U, 8U, 9U, 10U, 11U}) {
+    const ExecutionPlans plans(device(family), Int8Activations::On);
+    const bool registerTile = family <= 8;
+    const std::string where = "Apple" + std::to_string(family) + ": ";
+    const auto oneLane = plans.decodeRowClasses(16, moe, kernels);
+    require(std::ranges::binary_search(oneLane, 5U) == registerTile, where + "wrong 4/5-row gate boundary");
+    if (!registerTile) {
+      // The Inkling classes of upstream 1.7.4 at the assumed core count.
+      auto upstream = std::vector<uint32_t>{1, 2, 3, 6, 9};
+      if (family >= 10) upstream.push_back(16);
+      require(oneLane == upstream, where + "the upstream Inkling classes changed");
+    }
+    require(MessageGate::groupRows(4) == MessageGate::groupRows(5) &&
+                MessageGate::readsNormalized(4, plans.calibration().simdgroupMma) != registerTile &&
+                MessageGate::readsNormalized(5, plans.calibration().simdgroupMma),
+            where + "wrong 4/5-row gate variants");
+    for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+      layout.format = format;
+      DecodeRowKernels attention{.relativeAttention = true, .kvFormat = format};
+      const auto narrow = plans.decodeRowClasses(16, std::nullopt, attention, 4, kNarrowLaneRows);
+      const auto wide = plans.decodeRowClasses(16, std::nullopt, attention, 4, SPLASH_TARGET_VERIFY_ROWS);
+      if (!registerTile) {
+        const auto legacy = plans.decodeRowClasses(16, std::nullopt, {.relativeAttention = true}, 4);
+        require(narrow == legacy && wide == legacy, where + "cap or page format changed upstream classes");
+        continue;
+      }
+      if (format == kv::Format::Int8) {
+        require(narrow == wide && narrow == plans.decodeRowClasses(16, std::nullopt),
+                where + "register attention added a boundary within a cap");
+      } else {
+        require(std::ranges::binary_search(narrow, 6U) && !std::ranges::binary_search(wide, 6U),
+                where + "BF16 attention lost the narrow cap's 2/5-row boundary");
+      }
+      for (const StepRows step : {StepRows{4, 11, 8}, StepRows{4, 12, 8}, StepRows{4, 12, 16}}) {
+        std::array<kv::ChunkedPrefillParams, 4> sequences;
+        sequences.fill(sequenceOf(512, step.laneCap));
+        const auto plan = RelativeAttention::plan(sequences, layout, plans.calibration().attention,
+                                                  Int8Activations::On, RelativeAttention::workspace(128, layout),
+                                                  inkling.fullAttention(), StepKind::Decode,
+                                                  RelativeAttention::decodeLaneRows(step));
+        const std::string base = format == kv::Format::Int8 ? "relative_attention_q8_decode_register"
+                                                            : "relative_attention_bf16_decode";
+        const std::string wideSuffix = format == kv::Format::Int8 ? "_r16" : "_r16_unbounded";
+        require(plan.decodePipeline() == base + (step.laneCap == 16 ? wideSuffix : "") + "_scaled",
+                where + "wrong relative-attention pipeline for the step's cap: " + plan.decodePipeline());
+      }
+    }
+    if (!registerTile) continue;
+    std::array<std::vector<uint32_t>, model::StepCosts::kLanes> narrow, wide;
+    for (uint32_t lanes = 1; lanes <= narrow.size(); ++lanes) {
+      narrow[lanes - 1] = plans.decodeRowClasses(64, moe, kernels, lanes);
+      wide[lanes - 1] = plans.decodeRowClasses(64, moe, kernels, lanes, SPLASH_TARGET_VERIFY_ROWS);
+    }
+    model::StepCosts costs(narrow, 64, true, wide);
+    const auto price = [](uint32_t rows, uint32_t cap) { return 9.0 + rows * 0.25 + (cap == 16 ? 0.125 : 0); };
+    std::vector<double> replay;
+    for (const auto &point : costs.points(4))
+      replay.push_back(price(point.last, point.cap));
+    costs.measure(4, std::array{replay});
+    for (const auto &holds : {std::array{8, 1, 1, 1}, std::array{8, 2, 1, 1}, std::array{9, 1, 1, 1}}) {
+      const uint32_t rows = holds[0] + holds[1] + holds[2] + holds[3], cap = holds[0] == 9 ? 16 : 8;
+      const std::array<float, 8> sure{1, 1, 1, 1, 1, 1, 1, 1};
+      std::array<std::span<const float>, 4> chances;
+      for (size_t lane = 0; lane < holds.size(); ++lane)
+        chances[lane] = std::span(sure).first(holds[lane] - 1);
+      const auto choice = costs.choose(chances);
+      require(choice.step.rows == rows && choice.step.laneCap == cap && choice.milliseconds == price(rows, cap),
+              where + "a four-lane Inkling step did not take its cap's price");
     }
   }
 }
@@ -640,9 +745,11 @@ void precisionLineNamesWhatThePlansSelect() {
 int main() {
   try {
     baselinePlans();
+    inklingDecodeClasses();
     int8ActivationsSetting();
     precisionLineNamesWhatThePlansSelect();
     draftPlans();
+    draftAttentionPlans();
     ggufMoePlans();
     decodeStepsRoundNoActivations();
     unknownCoreCount();

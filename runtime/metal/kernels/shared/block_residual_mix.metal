@@ -76,7 +76,7 @@ inline float block_residual_mix_query_output(BlockResidualMixRow<Current> mix, u
 // softmax past a third; every simdgroup taking the softmax itself, into its
 // own copy with no second barrier, took longer on Apple10 and Apple11 (its
 // 32 copies on one core cost more than the barrier they save).
-template <class Current>
+template <bool PreciseScores, class Current>
 __attribute__((noinline)) void block_residual_mix_scores(BlockResidualMixRow<Current> mix,
                                                          device const float *query,
                                                          constant BlockResidualMixParams &p, uint tid, uint lane,
@@ -105,7 +105,10 @@ __attribute__((noinline)) void block_residual_mix_scores(BlockResidualMixRow<Cur
     for (uint s = 0; s < kStates; ++s) {
       const float squares = block_residual_mix_total(shared.partials + s * kMixSimdgroups, lane);
       const float dot = block_residual_mix_total(shared.partials + (kStates + s) * kMixSimdgroups, lane);
-      inverse[s] = precise::rsqrt(squares / p.hidden + kRmsEpsilon);
+      if constexpr (PreciseScores)
+        inverse[s] = precise::rsqrt(squares / p.hidden + kRmsEpsilon);
+      else
+        inverse[s] = rsqrt(squares / p.hidden + kRmsEpsilon);
       weight[s] = dot * inverse[s];
       if (s < states) maximum = max(maximum, weight[s] * p.scale);
     }
@@ -177,7 +180,7 @@ __attribute__((noinline)) void block_residual_mix_norm_outputs(BlockResidualMixR
 // message gates' inputs and the loop's messages. Grid: (rows, the first
 // mix's queries then the second's). Without a second mix its slots bind the
 // first's, and without normalized outputs those slots the outputs.
-template <class Current>
+template <class Current, bool PreciseScores>
 [[max_total_threads_per_threadgroup(BLOCK_RESIDUAL_MIX_THREADS)]]
 kernel void block_residual_mix(device const bfloat *stack0 [[buffer(0)]], device const Current *current0 [[buffer(1)]],
                                device const float *queries0 [[buffer(2)]], device float *output0 [[buffer(3)]],
@@ -195,7 +198,8 @@ kernel void block_residual_mix(device const bfloat *stack0 [[buffer(0)]], device
   const BlockResidualMixRow<Current> mix{(m ? stack1 : stack0) + ulong(row) * p.hidden,
                                          (m ? current1 : current0) + ulong(row) * p.hidden, p.stack, p.stack_plane};
   const ulong out = (ulong(row) * p.queries + q) * p.hidden;
-  block_residual_mix_scores(mix, (m ? queries1 : queries0) + ulong(q) * p.hidden, p, tid, lane, sg, shared);
+  block_residual_mix_scores<PreciseScores>(mix, (m ? queries1 : queries0) + ulong(q) * p.hidden, p, tid, lane, sg,
+                                          shared);
   block_residual_mix_outputs(mix, (m ? output1 : output0) + out,
                              mixes.normalized ? (m ? normalized1 : normalized0) + out : nullptr, p, tid, lane, sg,
                              shared);
@@ -206,7 +210,7 @@ kernel void block_residual_mix(device const bfloat *stack0 [[buffer(0)]], device
 // after the mix, which prepare their own tables, as after the
 // hyper-connection mix (shared/hyper_connection.metal). Unused norm and
 // output slots bind the first. Grid: (rows, queries).
-template <class Current>
+template <class Current, bool PreciseScores>
 [[max_total_threads_per_threadgroup(BLOCK_RESIDUAL_MIX_THREADS)]]
 kernel void block_residual_mix_norm(device const bfloat *stack [[buffer(0)]],
                                     device const Current *current [[buffer(1)]],
@@ -224,7 +228,7 @@ kernel void block_residual_mix_norm(device const bfloat *stack [[buffer(0)]],
   if (row >= p.rows || q >= p.queries || q >= kNorms) return;
   const BlockResidualMixRow<Current> mix{stack + ulong(row) * p.hidden, current + ulong(row) * p.hidden, p.stack,
                                          p.stack_plane};
-  block_residual_mix_scores(mix, queries + ulong(q) * p.hidden, p, tid, lane, sg, shared);
+  block_residual_mix_scores<PreciseScores>(mix, queries + ulong(q) * p.hidden, p, tid, lane, sg, shared);
   device const float *norm = q == 0 ? norm0 : q == 1 ? norm1 : norm2;
   device bfloat *output = q == 0 ? output0 : q == 1 ? output1 : output2;
   block_residual_mix_norm_outputs(mix, norm, output + ulong(row) * p.hidden, p, tid, lane, sg, shared);
@@ -336,7 +340,7 @@ kernel void block_residual_mix_chunks(device const bfloat *stack [[buffer(0)]],
 // fp32 output, and with normalized outputs `normalized` its bf16 rows the
 // message gate reads), Norm true as block_residual_mix_norm (`norm` its
 // norm, `normalized` its bf16 rows). Grid: (rows, 1).
-template <bool Norm>
+template <bool Norm, bool PreciseScores>
 [[max_total_threads_per_threadgroup(BLOCK_RESIDUAL_MIX_THREADS)]]
 kernel void block_residual_mix_convolved(
     device const bfloat *stack [[buffer(0)]], device float *current [[buffer(1)]],
@@ -364,7 +368,7 @@ kernel void block_residual_mix_convolved(
         taps, residual, current, layout[s], tree, tape, c, row, tid);
   const BlockResidualMixRow<float> mix{stack + ulong(row) * p.hidden, current + ulong(row) * p.hidden, p.stack,
                                        p.stack_plane};
-  block_residual_mix_scores(mix, queries, p, tid, lane, sg, shared);
+  block_residual_mix_scores<PreciseScores>(mix, queries, p, tid, lane, sg, shared);
   const ulong at = ulong(row) * p.hidden;
   if (Norm) {
     block_residual_mix_norm_outputs(mix, norm, normalized + at, p, tid, lane, sg, shared);
@@ -386,9 +390,13 @@ kernel void block_residual_mix_convolved(
            device const float *, device const float *, device bfloat *, device bfloat *, device bfloat *,            \
            constant BlockResidualMixesParams &, uint2, uint, uint, uint);                                            \
   template [[host_name("block_residual_mix" suffix)]] kernel BlockResidualMixKernel##Current                         \
-      block_residual_mix<Current>;                                                                                    \
+      block_residual_mix<Current, false>;                                                                             \
   template [[host_name("block_residual_mix_norm" suffix)]] kernel BlockResidualMixNormKernel##Current               \
-      block_residual_mix_norm<Current>;                                                                               \
+      block_residual_mix_norm<Current, false>;                                                                        \
+  template [[host_name("block_residual_mix" suffix "_precise")]] kernel BlockResidualMixKernel##Current              \
+      block_residual_mix<Current, true>;                                                                              \
+  template [[host_name("block_residual_mix_norm" suffix "_precise")]] kernel BlockResidualMixNormKernel##Current      \
+      block_residual_mix_norm<Current, true>;                                                                         \
   template [[host_name("block_residual_mix_sums" suffix)]] kernel void block_residual_mix_sums<Current>(              \
       device const bfloat *, device const Current *, device const float *, device float *,                           \
       constant BlockResidualMixParams &, uint2, uint, uint, uint);                                                    \
@@ -409,6 +417,10 @@ using BlockResidualMixConvolvedKernel =
          device const SplashTreeRow *, device bfloat *, constant BlockResidualMixConvolutionParams &, uint2, uint,
          uint, uint);
 template [[host_name("block_residual_mix_convolved")]] kernel BlockResidualMixConvolvedKernel
-    block_residual_mix_convolved<false>;
+    block_residual_mix_convolved<false, false>;
 template [[host_name("block_residual_mix_norm_convolved")]] kernel BlockResidualMixConvolvedKernel
-    block_residual_mix_convolved<true>;
+    block_residual_mix_convolved<true, false>;
+template [[host_name("block_residual_mix_convolved_precise")]] kernel BlockResidualMixConvolvedKernel
+    block_residual_mix_convolved<false, true>;
+template [[host_name("block_residual_mix_norm_convolved_precise")]] kernel BlockResidualMixConvolvedKernel
+    block_residual_mix_convolved<true, true>;
