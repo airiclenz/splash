@@ -560,14 +560,11 @@ struct Runtime::Impl {
   std::array<PageTableBinding, kLaneCount> pageTableBindings{};
   ModelTelemetry counters;
   // Each place that builds a step's command graph; graphs from one site
-  // share a shape. A constrained decode step's draft graph holds only the
-  // rope and draft dispatches; its own site keeps that small size from
-  // shrinking the full DecodeDraft graph's reservation.
+  // share a shape.
   enum class GraphSite : uint8_t {
     InitialSelection,
     Prefill,
     DecodeDraft,
-    ConstrainedDecode,
     DecodeTarget,
     VerifyForward,
     VerifyCommit,
@@ -4289,8 +4286,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   }
 
   const std::span<Impl::Request *const> entries(requests.data(), width);
-  const Impl::GraphSite site = constrained ? Impl::GraphSite::ConstrainedDecode : Impl::GraphSite::DecodeDraft;
-  CommandGraph draft = impl_->newGraph(site);
+  CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // A plain step runs no draft: the host lays its rows out.
   if (impl_->plainRows) {
@@ -4311,7 +4307,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
     impl_->draftModel.addMaskRows(draft, impl_->decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), width);
     impl_->encodeDraftBatchGraph(draft, entries, {logicalPositions.data(), width}, {depths.data(), width},
                                  std::span(proposals).first(width), step, choice.floor);
-    impl_->recordGraph(site, draft);
+    impl_->recordGraph(Impl::GraphSite::DecodeDraft, draft);
   }
   std::shared_ptr<SpilledKvReads> reads = impl_->decodeReads(items);
   // The weights it reads on demand and the spilled K/V its reads bring.
