@@ -5,12 +5,11 @@
 > Branch `apple7-m1-kernels` also carries fork-only server options and endpoints, described below.
 > This is a community port, not an official Inco release.
 >
-> - **M1/M2:** this branch ports [Splash 1.7.4](docs/release-notes/1.7.4.md) to Apple7/8 GPUs.
+> - **M1/M2:** this branch ports [Splash 1.7.5](docs/release-notes/1.7.5.md) to Apple7/8 GPUs.
 >   Packaged builds are listed on [the fork’s releases page](https://github.com/paperniuk/splash/releases).
-> - **On M1/M2 this build runs** the models upstream 1.7.4 loads (GGUF, including Prism ML's Ternary
+> - **On M1/M2 this build runs** the models upstream 1.7.5 loads (GGUF, including Prism ML's Ternary
 >   Bonsai `PQ2_0` and Qwen3.8-Flash-Next, and MLX checkpoints) on its own kernels, the vision
->   encoder included. Flash-Next `Q2_0` runs on a 64 GB Mac, about 77 tok/s on an M1 Max.
->   Models you already downloaded run from their folder with `--model-dir`.
+>   encoder included. Models you already downloaded run from their folder with `--model-dir`.
 > - **Neural Engine prefill** runs on M1/M2 too: the 27B processes long prompts about 1.5x faster
 >   on an M1 Max. `--disable-ane` keeps everything on the GPU.
 > - **Decode on an M1 Max** (27B MLX 4-bit): about 61 tok/s on a code prompt, 46-60 across code
