@@ -150,7 +150,7 @@ inline void gdn_gate_phase(device const bfloat *recurrent,
   for (uint g = 0; g < Groups; ++g) {
     const bfloat normalized = bfloat((value[g] * inverse) * float(weight[g]));
     const float z = float(gate[g]);
-    // Qwen3.5 gates by silu(z), Qwen3.8-Flash-Next by sigmoid(z).
+    // Qwen3.5 gates by silu(z), the Qwen4 architecture by sigmoid(z).
     hidden[hidden_base + 32 * g + lane] =
         bfloat((float(normalized) * (sigmoid_gate ? 1.0f : z)) /
                (1.0f + fast::exp2(-1.44269504089f * z)));

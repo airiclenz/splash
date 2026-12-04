@@ -404,15 +404,17 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (Scheduler::promoteStarved), admission that seeks lanes and holds refused
 # starts' followers back by each start's own priority, and the priority a
 # request is scheduled at in its snapshot, which engine-sim's release guard
-# reads.
-# The M1/M2 port adds 248 lines for prefill bounds, the serve overrides
-# and the Apple7/8 Neural Engine startup policy, including the two-step retry.
-# The fork raises the port's 35_423 by 802 for its engine timing, eviction
+# reads. 35,196 adds 21, raised by the owner on 2026-12-03, for the hot block
+# cache's automatic target, which grows into the readers' memory the history
+# staging already sets aside (planParts' growHotTarget). 35,444 adds back the
+# 248 the Apple7/8 port raised over 1.7.5's 35,175 for its kernels' and
+# prefill rules' extra lines.
+# The fork raises the port's 35_444 by 802 for its engine timing, eviction
 # and denial causes, status keys, tail checkpoint and --no-speculation
 # (1.7 to 1.7.3 merges; 1.7.3's 7 keep a head's state and a tail's kept
 # checkpoint apart in the write-behind and count released tails as growth;
 # 1.7.5 took the fork's replay count, re-run and quarantine fixes).
-ENGINE_LINE_BUDGET = 36_225
+ENGINE_LINE_BUDGET = 36_246
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
