@@ -143,7 +143,7 @@ def reasoning(body):
         raise APIError(400, "reasoning enabled must be a boolean")
     object_effort = sent.get("effort")
     if enabled is not None and object_effort is not None:
-        if (object_effort == "none") == enabled:
+        if (object_effort in ("none", "off")) == enabled:
             raise APIError(400, "reasoning enabled contradicts its effort")
     if enabled is False:
         object_effort = "none"

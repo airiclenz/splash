@@ -406,15 +406,20 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # request is scheduled at in its snapshot, which engine-sim's release guard
 # reads. 35,196 adds 21, raised by the owner on 2026-12-03, for the hot block
 # cache's automatic target, which grows into the readers' memory the history
-# staging already sets aside (planParts' growHotTarget). 35,444 adds back the
-# 248 the Apple7/8 port raised over 1.7.5's 35,175 for its kernels' and
+# staging already sets aside (planParts' growHotTarget). 35,201 adds 5, raised
+# by the owner on 2026-12-05, for serve-native's --loop-adapter, which the
+# model's inspection applies (model::withLoopAdapter). 35,206 adds 5 for a
+# lane free to run, which keeps no retry time (Engine::tick). 35,212 adds 6 for
+# a lane's window-part read that has not started when a failed read poisons
+# its block, which fails with it (Cache::pollTierTransfers). 35,460 adds back
+# the 248 the Apple7/8 port raised over 1.7.5's 35,175 for its kernels' and
 # prefill rules' extra lines.
-# The fork raises the port's 35_444 by 802 for its engine timing, eviction
+# The fork raises the port's 35_460 by 802 for its engine timing, eviction
 # and denial causes, status keys, tail checkpoint and --no-speculation
 # (1.7 to 1.7.3 merges; 1.7.3's 7 keep a head's state and a tail's kept
 # checkpoint apart in the write-behind and count released tails as growth;
 # 1.7.5 took the fork's replay count, re-run and quarantine fixes).
-ENGINE_LINE_BUDGET = 36_246
+ENGINE_LINE_BUDGET = 36_262
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
