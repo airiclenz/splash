@@ -3,6 +3,11 @@
 #include "CommandWatchdog.hpp"
 #include "Residency.hpp"
 #include "StderrLine.hpp"
+#include "metal/abi/BlockIndexer.h"
+#include "metal/abi/BlockResidualMix.h"
+#include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/HyperConnection.h"
+#include "metal/abi/MoE.h"
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
 #include "BackendInstrumentation.hpp"
 #endif
@@ -346,6 +351,28 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
     return library;
 }
 
+// M1/M2 can compile these shared kernels with a register budget that leaves
+// fewer threads than their dispatch takes (576 for vocabulary search on an
+// M1 Max). Request their dispatch limit when compiling those pipelines.
+NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
+    if (name == "decode_sample_vocabulary_search" || name == "decode_sample_vocabulary_draw")
+        return SPLASH_TARGET_VOCABULARY_THREADS;
+    if (name == "block_indexer_select" || name == "block_indexer_select_tree")
+        return BLOCK_INDEXER_SELECT_THREADS;
+    if (name == "norm_rms_staged" || name == "norm_rms_staged_f32")
+        return SPLASH_STAGED_NORM_THREADS;
+    if (name == "moe_combine_convolution")
+        return MOE_COMBINE_CONVOLUTION_ROWS * MOE_COMBINE_CONVOLUTION_CHANNELS;
+    if ((name.starts_with("hyper_connection_norm_quarters_") ||
+         name.starts_with("hyper_connection_combine_norm_quarters_")) &&
+        name.find("_mma_") == std::string_view::npos)
+        return HYPER_CONNECTION_NORM_QUARTER_THREADS;
+    if (name.starts_with("block_residual_mix") && name.find("_rows") == std::string_view::npos &&
+        name.find("_sums") == std::string_view::npos && name.find("_chunks") == std::string_view::npos)
+        return BLOCK_RESIDUAL_MIX_THREADS;
+    return 0;
+}
+
 // The pipeline of function `name` of `source` at these function constants,
 // and with `stagedExpertTiles` (an instrumented backend's,
 // BackendInstrumentation::stageExpertTiles) kMoeStagedOnly true where the
@@ -363,33 +390,38 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
 // dispatch.
 id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> source,
                                            std::string_view name, std::span<const uint32_t> constants,
-                                           [[maybe_unused]] bool stagedExpertTiles) {
+                                           [[maybe_unused]] bool stagedExpertTiles, bool apple7Or8) {
     NSString *key = checkedNSString(name, "pipeline name");
-    id<MTLFunction> function = [source newFunctionWithName:key];
-    if (!function) throw MetalBackendError("missing Metal function: " + std::string(name));
-    NSDictionary<NSString *, MTLFunctionConstant *> *declared = function.functionConstantsDictionary;
-    size_t span = 0;
-    bool uints = true;
-    std::vector<bool> declares(constants.size());
-    for (MTLFunctionConstant *constant in declared.allValues) {
-        if (!constant.required) continue;
-        span = std::max<size_t>(span, size_t{constant.index} + 1);
-        uints = uints && constant.type == MTLDataTypeUInt;
-        if (constant.index < declares.size()) declares[constant.index] = true;
-    }
-    if (!uints || span != constants.size()) {
-        throw MetalBackendError("pipeline " + std::string(name) + " sets " + std::to_string(constants.size()) +
-                                " uint function constants of the function's " + std::to_string(span));
-    }
-    for (size_t index = 0; index < constants.size(); ++index) {
-        if (!declares[index] && constants[index] != 0) {
-            throw MetalBackendError("pipeline " + std::string(name) + " sets function constant " +
-                                    std::to_string(index) + ", which the function does not declare, to " +
-                                    std::to_string(constants[index]));
+    id<MTLFunction> function = nil;
+    if (apple7Or8) {
+        function = [source newFunctionWithName:key];
+        if (!function) throw MetalBackendError("missing Metal function: " + std::string(name));
+        NSDictionary<NSString *, MTLFunctionConstant *> *declared = function.functionConstantsDictionary;
+        size_t span = 0;
+        bool uints = true;
+        std::vector<bool> declares(constants.size());
+        for (MTLFunctionConstant *constant in declared.allValues) {
+            if (!constant.required) continue;
+            span = std::max<size_t>(span, size_t{constant.index} + 1);
+            uints = uints && constant.type == MTLDataTypeUInt;
+            if (constant.index < declares.size()) declares[constant.index] = true;
+        }
+        if (!uints || span != constants.size()) {
+            throw MetalBackendError("pipeline " + std::string(name) + " sets " + std::to_string(constants.size()) +
+                                    " uint function constants of the function's " + std::to_string(span));
+        }
+        for (size_t index = 0; index < constants.size(); ++index) {
+            if (!declares[index] && constants[index] != 0) {
+                throw MetalBackendError("pipeline " + std::string(name) + " sets function constant " +
+                                        std::to_string(index) + ", which the function does not declare, to " +
+                                        std::to_string(constants[index]));
+            }
         }
     }
     NSError *error = nil;
-    if (!constants.empty()) {
+    if (constants.empty()) {
+        if (!function) function = [source newFunctionWithName:key];
+    } else {
         MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
         [values setConstantValues:constants.data() type:MTLDataTypeUInt
                         withRange:NSMakeRange(0, constants.size())];
@@ -400,13 +432,26 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
         }
 #endif
         function = [source newFunctionWithName:key constantValues:values error:&error];
-        if (!function) {
+        if (apple7Or8 && !function) {
             throw MetalBackendError("unable to specialize Metal function " + std::string(name) + ": " +
                                     errorDescription(error));
         }
     }
-    id<MTLComputePipelineState> result =
-        [device newComputePipelineStateWithFunction:function error:&error];
+    if (!function) {
+        throw MetalBackendError(
+            "missing Metal function: " + std::string(name) +
+            (error ? ": " + errorDescription(error) : ""));
+    }
+    id<MTLComputePipelineState> result;
+    if (const NSUInteger threads = apple7Or8 ? apple7Or8ThreadLimit(name) : 0) {
+        MTLComputePipelineDescriptor *descriptor = [MTLComputePipelineDescriptor new];
+        descriptor.computeFunction = function;
+        descriptor.maxTotalThreadsPerThreadgroup = threads;
+        result = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone
+                                                  reflection:nil error:&error];
+    } else {
+        result = [device newComputePipelineStateWithFunction:function error:&error];
+    }
     if (!result) {
         throw MetalBackendError(
             "unable to create Metal pipeline " + std::string(name) +
@@ -522,6 +567,24 @@ struct BackendAsyncState {
     mutable std::mutex gateMutex;
     uint64_t nextSequence = 0;
     uint64_t activeSequence = 0;
+    // A command submitted and not yet completed (activeSequence != 0 until
+    // completeSubmission), kept on Apple7/8 only (tracksSubmission) and read
+    // without the gate by the residency heartbeat (Residency), which must not
+    // wait on it: a command's buffers may be let go under the gate, and
+    // letting one go waits on the heartbeat's queue.
+    bool tracksSubmission = false;
+    std::atomic<bool> submissionActive{false};
+    // When the last tracked command completed, in AwakeClock nanoseconds,
+    // stored before submissionActive clears: the heartbeat's quiet period
+    // counts from it (Residency::kQuiet).
+    std::atomic<AwakeClock::rep> lastCompletion{0};
+
+    // Clears submissionActive and stamps the completion, under gateMutex.
+    void endTrackedSubmission() noexcept {
+        if (!tracksSubmission || !submissionActive.load(std::memory_order_relaxed)) return;
+        lastCompletion.store(AwakeClock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        submissionActive.store(false, std::memory_order_release);
+    }
     size_t activeDispatchCount = 0;
     __weak id<MTLCommandBuffer> activeCommand = nil;
     std::function<void(id<MTLCommandBuffer>)> activeCompletion;
@@ -564,6 +627,7 @@ struct BackendAsyncState {
                 "Metal backend already has an in-flight command");
         }
         activeSequence = ++nextSequence;
+        if (tracksSubmission) submissionActive.store(true, std::memory_order_release);
         return activeSequence;
     }
 
@@ -587,6 +651,7 @@ struct BackendAsyncState {
         commandWatchdog.complete(sequence);
         if (activeSequence == sequence) {
             activeSequence = 0;
+            endTrackedSubmission();
             activeCommand = nil;
             activeCompletion = {};
         }
@@ -595,6 +660,8 @@ struct BackendAsyncState {
     void completeSubmission(uint64_t sequence) noexcept {
         std::lock_guard lock(gateMutex);
         commandWatchdog.complete(sequence);
+        // The GPU is done with it, though its ticket may be taken later.
+        if (activeSequence == sequence) endTrackedSubmission();
     }
 
     // A host step of the command was taken up or returned at nowSeconds
@@ -1525,11 +1592,15 @@ struct MetalBackend::Impl {
                     item.pipeline =
                         pipelines.find(PipelineKeyView{item.source->pipelineName, item.source->constants})->second;
         }
-        for (const PreparedDispatch &item : dispatches)
-            if (item.threadCount > item.pipeline.maxTotalThreadsPerThreadgroup)
+        for (const PreparedDispatch &item : dispatches) {
+            if (item.threadCount > item.pipeline.maxTotalThreadsPerThreadgroup) {
+                if (!capabilities.isApple7Or8())
+                    throw MetalBackendError("threadsPerThreadgroup exceeds pipeline capability");
                 throw MetalBackendError("threadsPerThreadgroup " + std::to_string(item.threadCount) +
                                         " exceeds pipeline '" + item.source->pipelineName + "' capability " +
                                         std::to_string(item.pipeline.maxTotalThreadsPerThreadgroup));
+            }
+        }
     }
 
     // Creates the pipelines of `keys`, none of them cached, together
@@ -1558,7 +1629,7 @@ struct MetalBackend::Impl {
                     const auto started = AwakeClock::now();
                     try {
                         created[index].pipeline = createPipeline(device, library, requested[index].name,
-                                                                 requested[index].constants, staged);
+                                                                 requested[index].constants, staged, capabilities.isApple7Or8());
                     } catch (...) {
                         created[index].failure = std::current_exception();
                     }
@@ -1606,7 +1677,7 @@ struct MetalBackend::Impl {
     // outside the cache.
     id<MTLComputePipelineState> newPipeline(id<MTLLibrary> source, std::string_view name) {
         const auto started = AwakeClock::now();
-        id<MTLComputePipelineState> result = createPipeline(device, source, name, {}, false);
+        id<MTLComputePipelineState> result = createPipeline(device, source, name, {}, false, capabilities.isApple7Or8());
         noteCreated(name, {}, millisecondsSince(started));
         return result;
     }
@@ -1976,7 +2047,7 @@ struct MetalBackend::Impl {
     // experts, 4.6 against 44.6 tok/s). A spin held until the work ahead ended
     // gained nothing over plain steps there.
     void checkHostStepSpin() {
-        if (capabilities.appleGpuFamily < 9) {
+        if (capabilities.isApple7Or8()) {
             nextSpinCheck = AwakeClock::time_point::max();
             return;
         }
@@ -2072,7 +2143,7 @@ struct MetalBackend::Impl {
         // The buffers before the last commit as their encoding ends, or once
         // the host steps before them returned, so the GPU starts the
         // command's work while the rest is still encoded.
-        residency->use();
+        residency->command();
         // Metal may autorelease the command and its encoder, and the serving
         // loop's pool never drains, so their temporary ownership ends with
         // this submission. The command retains everything the GPU still
@@ -2562,9 +2633,23 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
         // Ending residency dispatches a kernel built here, so no pipeline or
         // driver program is compiled when a keep-alive lapses.
+        // On Apple7/8 its heartbeat rests while a command runs (Residency).
+        std::function<Residency::Busy()> busy;
+        if (impl_->capabilities.isApple7Or8()) {
+            impl_->asyncState->tracksSubmission = true;
+            busy = [state = impl_->asyncState] {
+                // In flight first: a command seen done has its completion stored.
+                Residency::Busy now;
+                now.inFlight = state->submissionActive.load(std::memory_order_acquire);
+                now.completed = AwakeClock::time_point(
+                    AwakeClock::duration(state->lastCompletion.load(std::memory_order_relaxed)));
+                return now;
+            };
+        }
         impl_->residency = std::make_shared<Residency>(
             impl_->device,
-            impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds);
+            impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds,
+            std::move(busy));
     }
     impl_->sampleDeviceMemory();
 }

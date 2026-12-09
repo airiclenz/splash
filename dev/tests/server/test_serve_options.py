@@ -160,15 +160,34 @@ OPTIONS = {
     ),
     "--loop-adapter": values(
         "--loop-adapter",
-        {str(LOOP_ADAPTER): LOOP_ADAPTER},
-        ("", str(LOOP_ADAPTER.parent)),
+        {
+            str(LOOP_ADAPTER): LOOP_ADAPTER,
+            "owner/looped:mlx/default_t2": serve_options.HubLoopAdapter(
+                "owner/looped", "mlx/default_t2"
+            ),
+            "owner/looped:/mlx/default_t3/": serve_options.HubLoopAdapter(
+                "owner/looped", "mlx/default_t3"
+            ),
+        },
+        (
+            "",
+            str(LOOP_ADAPTER.parent),
+            "owner/looped",
+            "owner/looped:",
+            "owner/looped:../mlx",
+            "looped:mlx/default_t2",
+        ),
     ),
     "--weights": values(
         "--weights",
         {"original": "original", "auto": "auto"},
         ("", "q8", "published", "16bit", "bf16"),
     ),
-    "--kv-format": values("--kv-format", {"int8": "int8", "bf16": "bf16"}, ("fp16",)),
+    "--kv-format": values(
+        "--kv-format",
+        {"int8": "int8", "bf16": "bf16", "nvfp4": "nvfp4"},
+        ("fp16", "fp4"),
+    ),
     "--state-format": values(
         "--state-format", {"fp32": "fp32", "bf16": "bf16"}, ("fp16", "int8")
     ),
@@ -225,6 +244,9 @@ OPTIONS = {
             "0.75G": 768 * 1024**2,
         },
         ("0", "bad", "-2G", ".5G"),
+    ),
+    "--ple-file-cache": values(
+        "--ple-file-cache", {"off": "off", "on": "on"}, ("", "auto", "ON", "true")
     ),
     "--expert-memory": values(
         "--expert-memory",
@@ -373,6 +395,7 @@ OPTIONS = {
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
+    "--strict-thinking": ([(["--strict-thinking"], True)], []),
 }
 
 
@@ -392,6 +415,9 @@ def native_command_lines():
 
 class ServeOptionsTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(
+            mock.patch.object(serve_options, "apple7_or_8", return_value=True)
+        )
         # The parsers' defaults ignore the caller's Splash settings.
         self.enterContext(mock.patch.dict(os.environ))
         for name in (
@@ -424,6 +450,20 @@ class ServeOptionsTests(unittest.TestCase):
             parse(arguments)
         self.assertEqual(raised.exception.code, 2)
         return stderr.getvalue()
+
+    def test_apple9_uses_upstream_options(self):
+        with (
+            mock.patch.object(serve_options, "apple7_or_8", return_value=False),
+            mock.patch.dict(os.environ, {"SPLASH_PREFILL_BOUND_MS": "1500"}),
+        ):
+            for parse, required in PARSERS:
+                args = parse(required)
+                self.assertIsNone(args.prefill_bound_ms)
+                self.assertNotIn("--prefill-bound-ms", serve_options.serve_argv(args))
+                for flag in ("--prefill-mode=full", "--ane-ffn-share=0.5"):
+                    self.assertIn(
+                        "unrecognized arguments", self.refuse(parse, [*required, flag])
+                    )
 
     def test_history_spacing_is_the_engines(self):
         # The server leaves --cache-history-spacing out at its default, so that
@@ -1015,6 +1055,23 @@ class ServeOptionsTests(unittest.TestCase):
         self.learn()
         parsed = api.parse_args(STALL_ARGS)
         self.assertEqual(api._native_command(parsed, parsed.model_root), STALL_COMMAND)
+
+    def test_a_hub_loop_adapter_serves_from_its_files_in_the_hub_cache(self):
+        names = [f"mlx/default_t2/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
+        cached = Path("/cache/snapshots/abc")
+        with mock.patch("install.hub.Repository.resolve") as resolve:
+            resolve.return_value.download.return_value = {
+                name: cached / name for name in names
+            }
+            folder = api._loop_adapter_folder(
+                serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
+            )
+        resolve.assert_called_once_with("owner/looped")
+        resolve.return_value.download.assert_called_once_with(names)
+        self.assertEqual(folder, cached / "mlx/default_t2")
+        # A local folder serves as it is.
+        self.assertEqual(api._loop_adapter_folder(LOOP_ADAPTER), LOOP_ADAPTER)
+        self.assertIsNone(api._loop_adapter_folder(None))
 
     def test_a_relaunch_asks_for_the_first_context_as_relaunch_context(self):
         """A relaunch after --max-context asks for the first engine's context

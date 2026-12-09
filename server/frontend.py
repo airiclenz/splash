@@ -30,6 +30,7 @@ from .documents import render_files
 from .errors import (
     APIError,
     ContextLengthError,
+    FrameSizeError,
     RequestValidationError,
     field_error,
     remaining_request_time,
@@ -238,6 +239,7 @@ class Frontend:
         max_reasoning_effort=None,
         default_thinking_token_budget=None,
         sampling_defaults=None,
+        strict_thinking=False,
     ):
         # What the engine serves, from its Ready (backend.runtime.capabilities):
         # the context follows the latest engine (max_context); its lanes are
@@ -320,7 +322,7 @@ class Frontend:
         }
         # By template source, each effort it rejects mapped to the retry it
         # renders, probed once so a request renders its template once.
-        self.effort_aliases = {
+        self.template_effort_aliases = {
             template.source: self._probe_effort_aliases(template.source)
             for template in chat_templates.templates.values()
         }
@@ -331,6 +333,9 @@ class Frontend:
         ):
             raise ValueError("invalid default_thinking_token_budget")
         self.default_thinking_token_budget = default_thinking_token_budget
+        # Whether a thinking request's thinking ends only at its close, never
+        # at a stop token (--strict-thinking).
+        self.strict_thinking = strict_thinking
         # The served family's published sampling, by field: what a request
         # gets for each of these it leaves out. Each is a value a request may
         # send, so a request that leaves it out is never refused for it.
@@ -349,6 +354,11 @@ class Frontend:
         self.preparation_lock = threading.Lock()
         self.preparation_active = 0
         self.preparation_waiting = 0
+        # Each reasoning effort the chat template rejected for a request, its
+        # own or the server's, with the alias it rendered instead
+        # (render_chat_template): the log says each once, and /status reports
+        # them. Under preparation_lock.
+        self.effort_aliases = {}
         # The Responses API's stored responses, which /status reports.
         self.response_store = response_store
         self.thinking_codec = thinking_codec
@@ -423,6 +433,7 @@ class Frontend:
                 "active": self.preparation_active,
                 "waiting": self.preparation_waiting,
             }
+            status["reasoning_effort_aliases"] = dict(self.effort_aliases)
         status["grammar_cache"] = self.constraint_factory.stats()
         status["response_store"] = self.response_store.stats()
         status["tool_calls"] = {"rejected": self.rejected_calls.stats()}
@@ -485,16 +496,17 @@ class Frontend:
             raise ContextLengthError(
                 tokens, self.max_context - 1, image_tokens_only=image_tokens_only
             )
-        # A thinking budget's end tokens follow, at most this many.
+        # A thinking budget's end tokens follow, at most this many, and the
+        # tokens a model that opens its reasoning itself opens it with.
         frame_bytes = (
             wire.REQUEST_FIXED_BYTES
             + 4 * tokens
             + wire.IMAGE_SPAN_BYTES * image_count
             + pixel_bytes
-            + 4 * wire.MAX_THINKING_END_TOKENS
+            + 4 * (wire.MAX_THINKING_END_TOKENS + len(self.chat_format.think_start_ids))
         )
         if frame_bytes > wire.MAX_FRAME_PAYLOAD_BYTES:
-            raise APIError(400, "images exceed the request size limit")
+            raise FrameSizeError()
 
     @staticmethod
     def _image_token_count(prompt_tokens, prepared):
@@ -800,7 +812,11 @@ class Frontend:
             template_kwargs.pop("reasoning_effort", None)
         template_effort = template_kwargs.get("reasoning_effort")
         messages, system_tools, later = _declarations(
-            normalize_messages(body.get("messages"), vision=self.vision)
+            normalize_messages(
+                body.get("messages"),
+                vision=self.vision,
+                frames_text_parts=self.chat_templates.frames_text_parts,
+            )
         )
         # Every declaration's tools share one name space, tool_choice and
         # grammar with the top-level ones.
@@ -885,7 +901,8 @@ class Frontend:
         """The prompt the template `source` renders from the request's
         messages and template variables, each quoted (PromptTokenizer.quote)
         as text a client sent: what a message, a tool definition or a
-        variable spells is never the template's own tag."""
+        variable spells is never the template's own tag; and the alias it
+        rendered in place of the reasoning effort (render_chat_template)."""
         with self.latencies.measure("template"):
             quote = self.prompt_tokenizer.quote
             return render_chat_template(
@@ -899,6 +916,20 @@ class Frontend:
                 },
                 self.retry_efforts,
             )
+
+    def _report_effort_alias(self, effort, alias):
+        """Log once that the chat template rejects the reasoning effort
+        `effort` and requests with it are served as `alias`: every such
+        request renders the same way, and a line for each would only repeat
+        it."""
+        with self.preparation_lock:
+            if effort in self.effort_aliases:
+                return
+            self.effort_aliases[effort] = alias
+        print_status(
+            f"Reasoning effort · {effort} is served as {alias}: "
+            f"the chat template of {self.model} rejects {effort}"
+        )
 
     def _render_prompt(
         self,
@@ -926,11 +957,16 @@ class Frontend:
             else:
                 tools = tools[: prompt.head_tool_count]
                 source = chat_template.declaring_source
+        # An effort the startup probe found this template rejects renders as
+        # its alias from the start, so the template renders once; the log
+        # and /status say so as for an alias found at render time.
+        effort = prompt.reasoning_effort
+        served = self.template_effort_aliases[chat_template.source].get(effort, effort)
+        if served != effort:
+            self._report_effort_alias(effort, served)
         options = {
             **template_options(
-                reasoning_effort=self.effort_aliases[chat_template.source].get(
-                    prompt.reasoning_effort, prompt.reasoning_effort
-                ),
+                reasoning_effort=served,
                 preserve_thinking=prompt.preserve_thinking,
                 tools=tools,
                 add_generation_prompt=add_generation_prompt,
@@ -945,7 +981,7 @@ class Frontend:
         remaining_request_time(deadline)
         try:
             try:
-                rendered = self._apply_chat_template(messages, source, options)
+                rendered, alias = self._apply_chat_template(messages, source, options)
             except TemplateError:
                 # The server's default effort reaches the template as its
                 # enable_thinking too, which a template may refuse beside the
@@ -961,7 +997,7 @@ class Frontend:
                 ):
                     raise
                 del options["enable_thinking"]
-                rendered = self._apply_chat_template(messages, source, options)
+                rendered, alias = self._apply_chat_template(messages, source, options)
             with self.latencies.measure("tokenization"):
                 tokens = self.prompt_tokenizer.encode(rendered, cache_salt)
         except APIError:
@@ -993,6 +1029,8 @@ class Frontend:
                 f": {unquoted(str(error))}" if isinstance(error, TemplateError) else ""
             )
             raise APIError(400, f"messages could not be rendered{reason}") from error
+        if alias is not None:
+            self._report_effort_alias(options["reasoning_effort"], alias)
         # The text the model reads; the marks said how it encodes.
         rendered = unquoted(rendered)
         # Text a client sent encodes as no added token, so each pad among the
@@ -1122,6 +1160,15 @@ class Frontend:
                 else "max_tokens"
             )
         max_new = self._output_budget(requested, prompt_tokens, output_field)
+        # Output a grammar ends, or that ignores its stop tokens, thinks as
+        # the model does.
+        if (
+            self.strict_thinking
+            and thinking
+            and constraint is None
+            and not options.ignore_eos
+        ):
+            flags |= wire.RequestFlag.STRICT_THINKING
         return self._generation_job(
             options,
             prompt_tokens,
@@ -1136,7 +1183,13 @@ class Frontend:
                 prompt.template_effort,
             ),
             chat_format=self.chat_format,
-            thinking_token_budget=options.thinking_token_budget if thinking else None,
+            # A generation prompt that opens the reasoning (thinking) or a
+            # model that opens it itself (think_start_ids) is a budget's.
+            thinking_token_budget=(
+                options.thinking_token_budget
+                if thinking or self.chat_format.think_start_ids
+                else None
+            ),
             tool_policy=tool_policy,
             response_validator=response_validator,
             response_format=body.get("response_format"),

@@ -45,16 +45,15 @@ It reuses cached prefixes and batches concurrent requests automatically.
 for an Apple M3 or newer on macOS 26.4 or later, open the disk image and drag
 Splash into Applications.
 
-The command line needs the same Mac and [Homebrew](https://brew.sh):
+Install the CLI with [Homebrew](https://brew.sh) and start a model:
 
 ```bash
 brew install incoai/tap/splash
 splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M
 ```
 
-The first run downloads the model and its matching draft and starts serving
-on `127.0.0.1:8000`. Later starts reuse the downloads; leave room on disk for
-them ([storage requirements](docs/server.md#model-storage)).
+The first run downloads the model and its matching draft. Later starts reuse
+both. See [storage requirements](docs/server.md#model-storage).
 
 Once it prints `Ready`, leave this terminal open. Open <http://127.0.0.1:8000>
 in your browser, or run an installed coding agent from another terminal:
@@ -83,7 +82,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 Reasoning follows the model default; `"reasoning_effort": "none"` turns it off
-in Chat. Anthropic Messages requests ask for reasoning with `thinking`.
+in Chat on models with a thinking switch. Anthropic Messages requests ask for reasoning with `thinking`.
 Flint and Inkling-2-Mini decide for themselves whether to reason: Inkling-2-Mini
 still reasons briefly when asked for none.
 `--max-reasoning-effort` lowers any request above it to that effort.
@@ -112,15 +111,15 @@ prints it without a running server: `Splash <version>` for a release,
 Splash supports these model families, with a matching DFlash2 draft selected
 automatically:
 
-| Model | GGUF example | MLX 4-bit |
+| Model | GGUF example | MLX example |
 | --- | --- | --- |
-| Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | `mlx-community/Qwen4-35B-A3B-4bit` |
-| Qwen3.8-27B | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M` | `mlx-community/Qwen3.8-27B-4bit` |
-| Qwen3.6-35B-A3B | `unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M` | `mlx-community/Qwen3.6-35B-A3B-4bit` |
-| Ornith-1.5-122B | `unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL` | `ornith-ai/Ornith-1.5-122B-MLX-4bit` |
-| Qwen3.8-Flash-Next | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | `mlx-community/Qwen3.8-Flash-Next-4bit` |
-| Flint | `unsloth/flint-GGUF:UD-Q4_K_XL` | `mlx-community/flint-mixed-3-4bit` |
-| Inkling-2-Mini | `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | `mlx-community/Inkling-2-Mini-4bit` |
+| Qwen4-35B-A3B | [`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main) | [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/tree/main) |
+| Qwen3.8-27B | [`unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit/tree/main) |
+| Qwen3.6-35B-A3B | [`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) | [`mlx-community/Qwen3.6-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit/tree/main) |
+| Qwen3.5-122B-A10B (including Ornith-1.5-122B) | [`unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/Ornith-1.5-122B-GGUF/tree/main) | [`ornith-ai/Ornith-1.5-122B-MLX-4bit`](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-4bit/tree/main) |
+| Qwen3.8-Flash-Next | [`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0`](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main) | [`mlx-community/Qwen3.8-Flash-Next-4bit`](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit/tree/main) |
+| Flint | [`unsloth/flint-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/flint-GGUF/tree/main) | [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit/tree/main) |
+| Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
 
 Unsloth GGUF variants span **1–8 bits**, including mixed-precision UD formats
 up to `UD-Q8_K_XL`, whose BF16 tensors load too. Whole-BF16 and F16 models are
@@ -142,13 +141,17 @@ Qwen3.6-35B-A3B and Inkling-2-Mini variants, and Qwen4-35B-A3B UD-Q4_K_M, run on
 [Qwen4-35B-A3B variants](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main) ·
 [Inkling-2-Mini variants](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main)
 
-Qwen4-35B-A3B uses [RadixArk's draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
-Vision and the tokenizer come from the target model's source.
-[Model loading and compatibility](docs/models.md#upstream-model-loading) ·
-[Supported formats](docs/models.md#gguf-targets)
+GGUFs include Unsloth’s 1–8-bit variants, mixed-precision UD and NVFP4.
+Choose a quantized variant with `--model OWNER/REPO:VARIANT`. GGUFs with
+more floating-point than quantized weight values are unsupported.
 
-To serve files already on this Mac, pass the target's GGUF file or GGUF/MLX
-directory directly, and a compatible local DFlash2 draft:
+Splash also supports NVFP4 checkpoints from NVIDIA, RadixArk and Unsloth,
+and Ternary Bonsai 2 and 2.5 with vision.
+
+[Model formats and compatibility](docs/models.md#upstream-model-loading) ·
+[Models tested on 24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs)
+
+To serve local files offline, point Splash at a GGUF file or model directory:
 
 ```bash
 splash serve --model local/qwen \
@@ -163,26 +166,28 @@ See [local model files](docs/models.md#local-model-files) for details.
 
 ## Settings
 
-Memory and context are sized automatically, up to the model's native context
-window. To set your own limits or cache options, add these to `splash serve`:
+Splash sizes memory and context automatically. Qwen4 supports up to 1,048,576
+tokens when memory permits. To override a setting, pass it to `splash serve`.
 
 | Option | Purpose |
 | --- | --- |
 | `--max-memory 28G` | Cap Metal memory use. |
-| `--idle-release off` | Keep the model in memory while idle (default: release after 10m). |
-| `--max-context 100K` | Set the context limit. Up to `1M` tokens. |
-| `--language-only` | Skip vision; serve text only. |
-| `--kv-format bf16` | Use BF16 KV cache. Default: 8-bit (INT8). |
+| `--idle-release off` | Keep the model loaded while idle (default timeout: 10m). |
+| `--max-context 100K` | Set the context limit. |
+| `--language-only` | Skip vision and serve text only. |
+| `--kv-format bf16` | Use BF16 KV cache (Qwen4: also `nvfp4`). Default: INT8. |
 | `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
-| `--prefill-bound-ms 1000` | Longest prefill GPU command buffer. Prefill ends a buffer at every layer, so 2048-token chunks still fit at most context lengths. Default: 2000 (`SPLASH_PREFILL_BOUND_MS`), so macOS does not abort long-context prefill for stalling the display (`ImpactingInteractivity`); after the first such abort the restarted engine bounds each whole command instead of each buffer (`--prefill-bound-scope command`), and each later abort halves the bound, down to 500. The bound yields to the Neural Engine FFN split: it never shrinks a prefill command below the split's calibrated least rows, rounded up to the tail alignment (256 on an M2 Pro with Qwen3.8-27B), so such a command may run past the bound; `--disable-ane` removes that floor. Unless a start gives `--prefill-bound-ms` or `--prefill-bound-scope` (or their variables), the bound an abort chose is kept in `~/Library/Application Support/Splash/prefill-bound.json` for this Mac model and macOS version and later starts begin from it; delete that file to reset. `--prefill-mode full` always sends whole 2048-token chunks. `/status` reports it as `scheduler.prefill_bound_ms`. |
+| `--prefill-bound-ms 1000` | On M1/M2, the longest prefill GPU command buffer. Prefill ends a buffer at every layer, so 2048-token chunks still fit at most context lengths. Default: 2000 (`SPLASH_PREFILL_BOUND_MS`), so macOS does not abort long-context prefill for stalling the display (`ImpactingInteractivity`); after the first such abort the restarted engine bounds each whole command instead of each buffer (`--prefill-bound-scope command`), and each later abort halves the bound, down to 500. The bound yields to the Neural Engine FFN split: it never shrinks a prefill command below the split's calibrated least rows, rounded up to the tail alignment (256 on an M2 Pro with Qwen3.8-27B), so such a command may run past the bound; `--disable-ane` removes that floor. Unless a start gives `--prefill-bound-ms` or `--prefill-bound-scope` (or their variables), the bound an abort chose is kept in `~/Library/Application Support/Splash/prefill-bound.json` for this Mac model and macOS version and later starts begin from it; delete that file to reset. `--prefill-mode full` always sends whole 2048-token chunks. `/status` reports it as `scheduler.prefill_bound_ms`. |
 | `--cached-states exact` | Cache recurrent states unquantized. Default: 8-bit (INT8). |
 | `--activations bf16` | Use BF16 activations. Default: auto. |
 | `--disable-ane` | Prefill on the GPU alone. Default: the 27B also uses the Neural Engine. |
-| `--ane-ffn-share 0.35 --ane-ffn-minimum-rows 520` | Set the Neural Engine's share of the prefill FFN and the least rows it takes. By default Splash calibrates the shares for one and two steps. On M1/M2 a fixed share defaults to 256 rows. A share of `0` keeps the FFN on the GPU. |
+| `--ane-ffn-share 0.35 --ane-ffn-minimum-rows 520` | On M1/M2, set the Neural Engine's share of the prefill FFN and the least rows it takes. By default Splash calibrates the shares for one and two steps. A fixed share defaults to 256 rows. A share of `0` keeps the FFN on the GPU. |
 | `--max-cache-disk 16G` | Cap the SSD cache (default: auto, up to 32 GiB; `0` turns it off). |
 | `--persistent-cache` | Keep the SSD cache across restarts. Off by default. |
 
-Use `--max-memory` to leave room for other applications.
+Qwen4-35B-A3B and Inkling-2-Mini default to BF16 activations. Other models
+use `auto`. Eligible models use the Neural Engine for prefill when faster.
+
 The server listens on localhost without authentication by default. For LAN
 access, authentication, browser apps on other origins, and other options, see
 [server configuration](docs/server.md#server-configuration) or
@@ -195,12 +200,10 @@ access, authentication, browser apps on other origins, and other options, see
 
 ## Performance
 
-Measured with Splash 1.0 on an M5 Pro (16-core GPU, 48 GB), using its model
-packages and selected SPEED-Bench coding prompts over HTTP. Ratios compare
-with the next-fastest engine measured in that benchmark. Qwen3.8-Flash-Next
-(`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0`) was measured the same way
-with this release on an M5 Pro (20-core GPU, 64 GB); its ratios compare with
-Strata serving the same GGUF on that Mac.
+Selected SPEED-Bench coding prompts over HTTP on M5 Pro:
+
+- **Splash 1.0** measured the 35B and 27B on a 16-core GPU with 48 GB. Ratios are against the next-fastest engine in the launch benchmark.
+- **Splash 1.4.0** measured Flash-Next Q2_0 on a 20-core GPU with 64 GB. Ratios are against Strata serving the same GGUF.
 
 | Metric | Qwen3.6-35B-A3B | Qwen3.8-27B | Qwen3.8-Flash-Next |
 | --- | ---: | ---: | ---: |
@@ -210,7 +213,7 @@ Strata serving the same GGUF on that Mac.
 | Aggregate decode · 4 concurrent short prompts | 357 tok/s (2.0×) | 170 tok/s (3.9×) | 171 tok/s (2.4×) |
 
 [Launch benchmarks](https://inco.ai/blog/splash/) ·
-[Measurement details](docs/performance.md#splash-10-launch-benchmarks) ·
+[Flash-Next benchmark](https://github.com/incoai/splash/releases/tag/1.4.0) ·
 [Run benchmarks locally](docs/validate.md#local-benchmarks)
 
 ### GGUF against llama.cpp
@@ -236,7 +239,7 @@ That is **2.5–3.2×** as fast on the 35B and **4.5–5.3×** on the 27B
 | llama.cpp: single-token vs. batched | 99.65–99.75% | 97.95% |
 | **Splash vs. llama.cpp** | **99.30–99.45%** | **97.83–98.14%** |
 
-Splash uses BF16 KV and `--disable-ane` in this comparison.
+The next-token comparison used BF16 KV and `--disable-ane`.
 [Benchmark details](docs/performance.md#gguf-against-llamacpp)
 
 ## Design

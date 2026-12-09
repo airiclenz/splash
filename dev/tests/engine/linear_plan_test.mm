@@ -175,20 +175,20 @@ void matrixTileFamilies() {
 }
 
 // Every Apple9 GPU runs plans of up to 32 rows on the register tile (which
-// takes Q4_K) and of 33 to 64 rows, past its four table tiles, on the staged
-// tile's 64-row height, the decode tiles' most (KernelCalibration.hpp: the
-// 10-core M4 measured it); past 64 rows the 128-row prefill tile.
+// takes Q4_K) and of 33 to 128 rows, past its four table tiles, on the staged
+// tile, past 64 rows its two row groups (KernelCalibration.hpp
+// kApple9PrefillDecodeTileRows); past 128 rows the 128-row prefill tile.
 void apple9StagesPastTheRegisterTile() {
   const Projection down = blockProjection(5120, 17408, 1);
-  for (const uint32_t cores : {1U, 10U, 11U, 14U, 40U})
-    for (const uint32_t rows : {32U, 33U, 48U, 64U, 65U}) {
+  for (const uint32_t cores : {1U, 10U, 11U, 14U, 40U, 80U})
+    for (const uint32_t rows : {32U, 33U, 48U, 64U, 65U, 96U, 97U, 128U, 129U}) {
       const LinearPlan plan =
           gpu(9, cores).plan({{5120, 17408}, rows, LinearEpilogue::Residual}, down);
-      const bool staged = rows > kMaximumRegisterRows && rows <= kMaximumDecodeTileRows;
+      const bool staged = rows > kMaximumRegisterRows && rows <= kMaximumStagedRows;
       const LinearTile tile =
           rows <= kMaximumRegisterRows ? LinearTile::GgufRegister : staged ? LinearTile::GgufStaged : LinearTile::GgufPrefill;
       if (plan.configuration().tile != tile ||
-          plan.storageRows() != (rows <= 32 ? 32U : staged ? stagedTileRows(rows) : 128U))
+          plan.storageRows() != (rows <= 32 ? 32U : staged ? stagedTileRows(rows) : 256U))
         broke("Apple9 chunk tile", 9, cores, plan.workload());
     }
 }
@@ -196,8 +196,9 @@ void apple9StagesPastTheRegisterTile() {
 // A decode step's plans of 65 to 128 rows run two row groups at its rows,
 // Apple9's of the staged tile (stagedRowGroups) and Apple10's and Apple11's of
 // the matrix tile (matrixRowGroups), unsplit or split by the device's law, and
-// past 128 rows the prefill tile; a prefill chunk's plans of those rows keep
-// 1.7.0's prefill tiles (StepKind).
+// past 128 rows the prefill tile. A prefill chunk's plans of those rows are the
+// step's where the device row's prefillDecodeTileRows holds them (Apple9's
+// 128), and Apple10's and Apple11's (64) the prefill tile.
 void decodeStepsRunRowGroups() {
   const Projection down = blockProjection(5120, 17408, 1), gdn = blockProjection(16640, 5120, 1);
   for (const auto [family, cores] : {std::pair{9U, 10U}, {10U, 16U}, {10U, 32U}, {11U, 12U}})
@@ -212,7 +213,8 @@ void decodeStepsRunRowGroups() {
             !groups ? LinearTile::GgufPrefill : matrix ? LinearTile::GgufMatrix : LinearTile::GgufStaged;
         if (step.configuration().tile != tile ||
             (groups && step.storageRows() != (matrix ? matrixStorageRows(rows) : stagedTileRows(rows))) ||
-            chunk.configuration().tile != LinearTile::GgufPrefill)
+            (groups && !matrix ? chunk.configuration() != step.configuration() || chunk.storageRows() != step.storageRows()
+                               : chunk.configuration().tile != LinearTile::GgufPrefill))
           broke("decode step row groups", family, cores, w);
       }
   static_assert(stagedTileRows(65) == 96 && stagedTileRows(96) == 96 && stagedTileRows(97) == 128 &&
@@ -330,7 +332,8 @@ void prefillInt8Rule() {
         const LinearPlan plan = linear.plan(*p, rows, epilogue), off = bf16.plan(*p, rows, epilogue);
         // A chunk of the decode tiles' rows runs Apple10's and Apple11's matrix tile, or Apple9's staged tile.
         const LinearTile decodeTile = family >= 10 ? LinearTile::GgufMatrix : LinearTile::GgufStaged;
-        const LinearTile bf16Tile = rows <= kMaximumDecodeTileRows ? decodeTile : LinearTile::GgufPrefill;
+        const LinearTile bf16Tile =
+            rows <= decodeTileRows(law, StepKind::Prefill) ? decodeTile : LinearTile::GgufPrefill;
         const LinearTile tile =
             bf16Tile == LinearTile::GgufPrefill && int8 && p != &mixed ? LinearTile::GgufPrefillInt8 : bf16Tile;
         const uint32_t k = plan.workload().matrix.inputSize;
@@ -587,12 +590,12 @@ void ggufPlans() {
                                             blockProjection(17408, 5120, 1));
   require(registerGateUp.gateScratchBytes() == gateBytes(registerGateUp),
           "Apple9 GGUF gate/up runs a gate pass into the gate scratch");
-  // Past the register tile's 32 rows the staged tile holds a plan up to 64, the prefill tile past them.
-  for (const uint32_t rows : {33U, 64U, 100U})
+  // Past the register tile's 32 rows the staged tile holds a plan up to 128, the prefill tile past them.
+  for (const uint32_t rows : {33U, 64U, 100U, 128U, 129U})
     require(m3.plan({{5120, 17408}, rows, LinearEpilogue::Residual}, blockProjection(5120, 17408, 1))
                     .configuration()
-                    .tile == (rows <= kMaximumDecodeTileRows ? LinearTile::GgufStaged : LinearTile::GgufPrefill),
-            "Apple9 GGUF plans past the register tile stage up to 64 rows, take the prefill tile past them");
+                    .tile == (rows <= kMaximumStagedRows ? LinearTile::GgufStaged : LinearTile::GgufPrefill),
+            "Apple9 GGUF plans past the register tile stage up to 128 rows, take the prefill tile past them");
   require(m3.ggufFloatTile(2048, 256, QuantizedSegment::kFloat32) == FloatTile::Simdgroup,
           "Apple9 float projections take the simdgroup tile");
   // The bound covers the register tile's 32 rows and the staged tile's 64.
@@ -1478,6 +1481,26 @@ void decodeInt8Setting(metal::MetalBackend &backend) {
   require(int8, "no decode plan of a rotated PQ2_0 projection takes int8 activations with them on");
 }
 
+void shapePlanningLeavesPrecisionUnchanged() {
+  ProjectionShape rotated = blockProjection(8192, 5120, 1, GGUF_FMT_PQ20).shape();
+  rotated.rotated = true;
+  const Projection affine = blockProjection(5120, 17408, 1, GGUF_FMT_AF4G64);
+  for (const auto [family, cores] : {std::pair{10U, 16U}, {11U, 12U}}) {
+    const ExecutionPlans plans(simulatedDevice(family, cores), Int8Activations::On);
+    const auto line = [&] { return plans.activationsDescription(kv::Layout{1, 2, 256}, 8, 0, {}, {}); };
+    constexpr uint32_t rows = 16, prefillRows = 2048;
+    require(selectProjection(plans.calibration(), Int8Activations::On, StepKind::Decode,
+                             {{rotated.outputSize, rotated.inputSize}, rows}, unitFormats(rotated)).decodeInt8,
+            "the rotated shape must select an int8 tile for the sizing check");
+    (void)plans.decodeLinear().storageRows(rows, rotated);
+    (void)plans.linear().storageRows(prefillRows, affine.shape());
+    require(line() == "auto, bf16 throughout for this model on this GPU", "sizing changed the precision line: " + line());
+    require(plans.linear().plan(affine, prefillRows).configuration().tile == LinearTile::GgufPrefillInt8 &&
+                line() == "auto, int8 in prefill chunks of more than 64 rows",
+            "the prefill plan's int8 tile was not named: " + line());
+  }
+}
+
 // The start's precision line names a rotated PQ2_0 unit's int8 decode tiles
 // by the plans that took them (ExecutionPlans::activationsDescription): none
 // before any plan; "in decode" once a decode step's 16-row plan took them; a
@@ -1914,6 +1937,9 @@ void apple7PrefillSplits() {
     for (const uint32_t cores : {10U, 12U, 16U, 32U, 40U}) {
       const Linear linear = gpu(family, cores);
       for (const uint32_t rows : {65U, 128U, 384U, 1024U, 2048U}) {
+        // Chunks within the device's decode-tile rows run the decode tiles,
+        // which split (#1095: Apple9's of 65 to 128 rows).
+        if (rows <= linear.calibration().projection.prefillDecodeTileRows) continue;
         const LinearPlan plan = linear.plan(hcDown, rows, LinearEpilogue::None);
         require(plan.configuration().splits == 1 && plan.scratchSize().partials == 0 &&
                     plan.scratchSize().counters == 0,
@@ -2340,6 +2366,7 @@ int main(int argc, char **argv) {
     chunkRowPlans();
     sideBySidePlans();
     prefillInt8Rule();
+    shapePlanningLeavesPrecisionUnchanged();
     apple7PrefillSplits();
     apple7DecodePrefillSplits();
     apple7DecodePasses();

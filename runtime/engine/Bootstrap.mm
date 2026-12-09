@@ -417,9 +417,14 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
     throw RuntimeBootstrapError(error);
   }
   auto &engineConfig = config.nativeLoop.engine;
-  if (!engineConfig.contendedPrefillRows)
-    engineConfig.contendedPrefillRows =
-        defaultContendedFloorRows(resources->backend().capabilities().appleGpuFamily);
+  const uint32_t family = resources->backend().capabilities().appleGpuFamily;
+  engineConfig.reportPrefillBound = family == 7 || family == 8;
+  if (!engineConfig.reportPrefillBound) {
+    engineConfig.prefillCommandMilliseconds = kUnboundedPrefillCommand;
+    engineConfig.contendedPrefillRows = kDefaultContendedFloorRows;
+  } else if (!engineConfig.contendedPrefillRows) {
+    engineConfig.contendedPrefillRows = defaultContendedFloorRows(family);
+  }
 
   RuntimeBootstrapReport base = reportForPlan(resources->memoryPlan());
   const uint32_t planContext =
@@ -468,8 +473,8 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   config.nativeLoop.engine.maxImagePatches =
       config.resources.model.hasVision() ? config.resources.maximumImagePatches
                                          : 0;
-  // An image start whose vision memory and prompt cannot fit together is
-  // refused before it takes any (Engine::imagesFit).
+  // An image start whose vision memory and prompt cannot fit together spills,
+  // or else is refused before it takes any (Engine::imagesFit).
   if (config.nativeLoop.engine.maxImagePatches)
     config.nativeLoop.engine.residentTokensBeside = [plan = resources->memoryPlan()](uint64_t bytes) {
       return plan.residentTokensBeside(bytes);

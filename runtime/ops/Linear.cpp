@@ -2,6 +2,7 @@
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/HyperConnection.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelSelection.hpp"
 
@@ -241,10 +242,6 @@ LinearPlan Linear::planUnit(LinearWorkload w, uint32_t planOutputs, const UnitFo
   // kernel (requireLeadingInputs): it runs the prefill tile unsplit.
   if (p && p->planeInputs() && result.config_.tile == LinearTile::GgufPrefill) result.config_.splits = 1;
   result.rotated_ = rotated;
-  if (const LinearConfig &config = result.configuration(); taken_ && config.tile == LinearTile::GgufPrefillInt8)
-    Int8PathsTaken::mark(taken_->prefillTile);
-  else if (taken_ && config.decodeInt8)
-    Int8PathsTaken::mark(step_ == StepKind::Decode ? taken_->decodeTiles : taken_->prefillDecodeTiles);
   return result;
 }
 
@@ -285,9 +282,21 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection 
   std::array<UnitFormats, 2> tensors{};
   const bool pair = w.epilogue == LinearEpilogue::GateUp && gate;
   if (pair) tensors = {unitFormats(std::span(&projections[0], 1)), unitFormats(std::span(&projections[1], 1))};
-  return planUnit(w, p.planOutputs(), unitFormats(projections),
-                  pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{}, p.destination,
-                  static_cast<bool>(p.rotation), &p, gate);
+  LinearPlan plan = planUnit(w, p.planOutputs(), unitFormats(projections),
+                            pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{},
+                            p.destination, static_cast<bool>(p.rotation), &p, gate);
+  if (taken_) {
+    std::span<const LinearPlan> passes = plan.passes();
+    if (passes.empty()) passes = {&plan, 1};
+    for (const LinearPlan &pass : passes) {
+      const LinearConfig &config = pass.configuration();
+      if (config.tile == LinearTile::GgufPrefillInt8)
+        Int8PathsTaken::mark(taken_->prefillTile);
+      else if (config.decodeInt8)
+        Int8PathsTaken::mark(step_ == StepKind::Decode ? taken_->decodeTiles : taken_->prefillDecodeTiles);
+    }
+  }
+  return plan;
 }
 
 LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilogue, const Projection *gate,
@@ -327,11 +336,10 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
       if (epilogue != LinearEpilogue::GateUp || count <= kMaximumDecodeTileRows)
         bound.include(ggufDecodeScratchSize({matrix, count, epilogue}, unitFormats(shape), shape.planOutputs));
   // A plan stores at most its rows' tiles: the decode tiles' up to their rows
-  // (a decode step's kMaximumStagedRows, a chunk's kMaximumDecodeTileRows),
-  // the staged tile's or the matrix tile's fragments, the prefill tiles'
-  // whole 128-row tiles.
+  // (decodeTileRows), the staged tile's or the matrix tile's fragments, the
+  // prefill tiles' whole 128-row tiles.
   static_assert(SPLASH_PREFILL_TOKEN_BUDGET % GGUF_PREFILL_ROWS == 0, "the prefill tiles cover the budget exactly");
-  const uint32_t storage = rows <= (step_ == StepKind::Decode ? kMaximumStagedRows : kMaximumDecodeTileRows)
+  const uint32_t storage = rows <= decodeTileRows(calibration_.projection, step_)
                                ? std::max({rows, stagedStorageRows(rows, true), matrixStorageRows(rows)})
                                : (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
@@ -378,8 +386,13 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b,
   if (gate) requireLeadingInputs(selected, *gate);
   const uint64_t rows = selected.storageRows();
   requireBytes(b.input, rows * k * 2, "projection input");
-  requireBytes(b.output, rows * n * elementBytes(selected.destination()), "projection output");
-  if (w.epilogue == LinearEpilogue::Residual) requireBytes(b.residual, rows * n * 2, "projection residual");
+  if (w.epilogue == LinearEpilogue::HyperMix) {
+    requireBytes(b.output, uint64_t{w.rows} * (n / HYPER_CONNECTION_MAXIMUM_STREAMS) * 2, "projection output");
+    requireBytes(b.residual, uint64_t{w.rows} * n * 2, "projection normalized");
+  } else {
+    requireBytes(b.output, rows * n * elementBytes(selected.destination()), "projection output");
+    if (w.epilogue == LinearEpilogue::Residual) requireBytes(b.residual, rows * n * 2, "projection residual");
+  }
   requireBytes(b.gateScratch, selected.gateScratchBytes(), "projection gate scratch");
   const LinearScratchSize scratch = selected.scratchSize();
   requireBytes(b.scratch.input, scratch.input, "projection scratch table");
