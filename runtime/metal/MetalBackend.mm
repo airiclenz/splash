@@ -1413,6 +1413,20 @@ struct MetalBackend::Impl {
     uint32_t everyFromLast = 0;
     std::vector<DispatchSnapshot> everySnapshots;
 
+    // Puts a snapshot's host step `step` into `events` in dispatch order,
+    // joining at it the host step whose beside dispatches it falls among (the
+    // backend's CommandGraph::joinHost): those after it then wait for that
+    // step's work, as checkEvents requires, and the copy is still taken right
+    // after its dispatch, as a Qwen4 decode's MoE selections among its PLE
+    // stage's beside dispatches.
+    static void insertSnapshotStep(std::vector<EventStep> &events, EventStep step) {
+        for (EventStep &open : events)
+            if (open.kind == EventStep::Kind::Host && open.before <= step.before &&
+                step.before < open.before + open.beside)
+                open.beside = step.before - open.before;
+        events.insert(std::ranges::upper_bound(events, step.before, {}, &EventStep::before), std::move(step));
+    }
+
     // `command` with a host step after each of its dispatches of everyPrefix,
     // its events in `events`; none if it holds none.
     std::optional<Command> withEverySnapshot(const Command &command, std::vector<EventStep> &events) {
@@ -1435,7 +1449,7 @@ struct MetalBackend::Impl {
                 taken.buffer.assign(contents, contents + view.sizeBytes());
                 everySnapshots.push_back(taken);
             };
-            events.insert(std::ranges::upper_bound(events, step.before, {}, &EventStep::before), std::move(step));
+            insertSnapshotStep(events, std::move(step));
             any = true;
         }
         if (!any) return std::nullopt;
@@ -1492,7 +1506,7 @@ struct MetalBackend::Impl {
             }
         };
         events.assign(command.events.begin(), command.events.end());
-        events.insert(std::ranges::upper_bound(events, before, {}, &EventStep::before), std::move(step));
+        insertSnapshotStep(events, std::move(step));
         snapshotPipeline.clear();
         return Command{command.dispatches, events};
     }

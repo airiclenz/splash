@@ -721,6 +721,50 @@ void shutdownSparesACommandThatCompletes(const std::string &metallibPath) {
     std::cout << "PASS shutdown spares a command that completes\n";
 }
 
+// A snapshot's host step (snapshotEvery, snapshotAfter) after a dispatch among
+// a host step's beside dispatches, as a Qwen4 decode's MoE selections among
+// its PLE stage's (decode-profile --experts and --census): the beside
+// dispatches end at the snapshot, the rest wait for that host step's work,
+// and each copy holds what the work up to its dispatch left.
+void snapshotsAmongBesideDispatches(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    auto counter = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<uint32_t *>(counter.contents());
+    const uint32_t count = 1, increment = 1;
+    const ComputeDispatch add{"test_add_u32", {{0, counter}},
+                              {{1, &count, sizeof(count)}, {2, &increment, sizeof(increment)}}, {1, 1, 1}, {1, 1, 1}};
+    const std::vector<ComputeDispatch> three(3, add);
+    // A host step at dispatch 0 or 1, beside the two dispatches after it.
+    for (const size_t at : {size_t{0}, size_t{1}}) {
+        *value = 0;
+        bool worked = false;
+        EventStep host{at, {}, 0, EventStep::Kind::Host, [&] { worked = true; }};
+        host.beside = 2;
+        BackendInstrumentation::snapshotEvery(backend, "test_add", 0);
+        (void)backend.submitCommandAsync(Command{three, {&host, 1}}).wait();
+        BackendInstrumentation::snapshotEvery(backend, {}, 0);
+        const auto snapshots = BackendInstrumentation::takeSnapshots(backend);
+        require(worked && *value == 3 && snapshots.size() == 3,
+                "a command with snapshots among beside dispatches did not run whole");
+        for (uint32_t index = 0; index < 3; ++index) {
+            uint32_t copied = 0;
+            require(snapshots[index].buffer.size() == sizeof(copied), "a snapshot copied the wrong view");
+            std::memcpy(&copied, snapshots[index].buffer.data(), sizeof(copied));
+            require(copied == index + 1, "a snapshot among beside dispatches missed the work up to its dispatch");
+        }
+        *value = 0;
+        BackendInstrumentation::snapshotAfter(backend, "test_add_u32", {0});
+        (void)backend.submitCommandAsync(Command{three, {&host, 1}}).wait();
+        const auto after = BackendInstrumentation::takeSnapshot(backend);
+        uint32_t copied = 0;
+        require(after.size() == 1 && after[0].size() == sizeof(copied), "snapshotAfter copied no view");
+        std::memcpy(&copied, after[0].data(), sizeof(copied));
+        require(*value == 3 && copied == 1, "snapshotAfter among beside dispatches missed its dispatch's work");
+    }
+    require(backend.healthy(), "snapshots among beside dispatches marked the backend unhealthy");
+    std::cout << "PASS snapshots among a host step's beside dispatches end them\n";
+}
+
 // Profiling times every dispatch of every command, a command of one dispatch
 // included, and hands back a completed ticket with their summed time.
 void dispatchProfilingCoversEveryCommand(const std::string &metallibPath) {
@@ -3941,6 +3985,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"shutdownLeavesTicketTeardownToTheCommand", [] { shutdownLeavesTicketTeardownToTheCommand(metallib); }},
         {"shutdownSparesACommandThatCompletes", [] { shutdownSparesACommandThatCompletes(metallib); }},
         {"dispatchProfilingCoversEveryCommand", [] { dispatchProfilingCoversEveryCommand(metallib); }},
+        {"snapshotsAmongBesideDispatches", [] { snapshotsAmongBesideDispatches(metallib); }},
         {"commandBreaksSplitBuffers", [] { commandBreaksSplitBuffers(metallib); }},
         {"breakAfterAHostStepWaitsForIt", [] { breakAfterAHostStepWaitsForIt(metallib); }},
         {"preparedPipelinesCompileAhead", [] { preparedPipelinesCompileAhead(metallib); }},
