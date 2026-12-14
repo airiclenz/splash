@@ -429,4 +429,10 @@ def print_request(record):
         last_id = token_ids[-1] if token_ids else "none"
         parts.append(f"ids {','.join(map(str, token_ids))}")
         parts.append(f"end {outcome}/{last_id}")
+    # A request strict thinking held to its close of thinking, and one the
+    # output limit ended inside its thinking, which /status counts.
+    if record.get("strict_thinking"):
+        parts.append("strict thinking")
+    if record.get("thinking_open_at_length"):
+        parts.append("thinking open at length")
     print_status(" · ".join(parts))

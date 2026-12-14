@@ -50,7 +50,7 @@
 // indexer queries sharing most of their direction as consecutive tokens' do;
 // a prefill chunk as a prompt sequence (ops::BlockIndexer::addPool,
 // addSelect), the verify lanes as a verify step whose lanes are chains on the
-// device (addTreePool, addTreeSelect: each row's own blocks pooled into its
+// device (addTreeProjectPool, addTreeSelect: each row's own blocks pooled into its
 // block key and scored from there).
 // q4 is Qwen4-35B-A3B's GQA-8 attention over the same sparse pages, which
 // --qsa and --located take as fn's; its kernels alone are compiled for
@@ -293,15 +293,24 @@ QsaIndexer qsaIndexer(metal::MetalBackend &backend, const AttentionFixturePlan &
   const uint32_t lanes = plan.lanes, rows = plan.rows, laneRows = lanes * rows;
   uint64_t pages = 0;
   for (uint32_t lane = 0; lane < lanes; ++lane) pages += plan.pages[lane];
-  result.index = backend.allocateBuffer(pages * pageBlocks * D * 2, metal::BufferStorage::Shared,
+  // An entry holds its page's index in the low SPLASH_KV_PAGE_INDEX_BITS alone
+  // (abi/KvExtent.h): the index starts at an address that leaves them clear,
+  // and a page past them counts from a later extent.
+  constexpr uint64_t extentPages = uint64_t{SPLASH_KV_PAGE_INDEX_MASK} + 1;
+  constexpr uint64_t extentBytes = extentPages * pageBlocks * D * 2;
+  static_assert(extentBytes % extentPages == 0);
+  result.index = backend.allocateBuffer(pages * pageBlocks * D * 2 + extentPages, metal::BufferStorage::Shared,
                                         "attention-sweep-index", metal::BufferReach::Addressed);
-  auto *pooled = static_cast<uint16_t *>(result.index.contents());
+  const uint64_t skipped = -result.index.gpuAddress() & SPLASH_KV_PAGE_INDEX_MASK;
+  const uint64_t index = result.index.gpuAddress() + skipped;
+  auto *pooled = reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(result.index.contents()) + skipped);
   for (uint64_t value = 0; value < pages * pageBlocks * D; ++value) pooled[value] = bfloat16(noise(value, 1));
   uint64_t page = 0;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     metal::MetalBuffer table = sharedBuffer<uint64_t>(backend, plan.pages[lane], "attention-sweep-index-table");
     auto *entries = static_cast<uint64_t *>(table.contents());
-    for (uint32_t index = 0; index < plan.pages[lane]; ++index) entries[index] = result.index.gpuAddress() | page++;
+    for (uint32_t entry = 0; entry < plan.pages[lane]; ++entry, ++page)
+      entries[entry] = (index + page / extentPages * extentBytes) | page % extentPages;
     backend.setTableReach(table, std::span(&result.index, 1));
     result.tables.push_back(std::move(table));
     metal::MetalBuffer pending = sharedBuffer<uint16_t>(backend, BLOCK_INDEXER_PENDING * D, "attention-sweep-pending");
@@ -401,6 +410,11 @@ QsaBlocks qsaBlocks(metal::MetalBackend &backend, const AttentionFixturePlan &pl
 // fixture's pool to a block cache of the pool's layout and extents, at a
 // shuffled place (moveBlock), where the attention reads it through its
 // location; a block of the page its rows write stays SPLASH_ATTENTION_PAGED.
+// A block that more than one of a lane's tiles lists (a verify of more than
+// SPLASH_ATTENTION_TILE_ROWS rows) moves once and every such tile reads it
+// there, as the hot block cache places a block once a resolve
+// (model::KvBlockCache::resolve): a second move would copy the complement the
+// first left in the pool.
 // The lists are those the case's graph made last, which it makes again alike.
 void locate(metal::MetalBackend &backend, AttentionFixture &fixture, QsaBlocks &qsa) {
   constexpr uint32_t pageBlocks = kv::kPageTokens / kQsaBlockTokens;
@@ -420,6 +434,8 @@ void locate(metal::MetalBackend &backend, AttentionFixture &fixture, QsaBlocks &
   qsa.blocks.locations = sharedBuffer<uint32_t>(backend, uint64_t{qsa.lists} * stride, "attention-sweep-locations");
   auto *locations = static_cast<uint32_t *>(qsa.blocks.locations.contents());
   uint32_t placed = 0;
+  // Each moved block's location, by lane and block.
+  std::map<std::pair<uint32_t, uint32_t>, uint32_t> moved;
   for (uint32_t list = 0; list < qsa.lists; ++list)
     for (uint32_t entry = 0, lane = list / laneLists; entry < counts[list]; ++entry) {
       const uint32_t block = lists[uint64_t{list} * stride + entry] >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
@@ -428,9 +444,13 @@ void locate(metal::MetalBackend &backend, AttentionFixture &fixture, QsaBlocks &
         location = SPLASH_ATTENTION_PAGED;
         continue;
       }
-      location = slots[placed++];
-      moveBlock(plan.poolLayout(), plan.geometry.layer, fixture.pool(), fixture.page(lane, block * kQsaBlockTokens),
-                block % pageBlocks, *qsa.cache, location / pageBlocks, location % pageBlocks);
+      const auto [place, first] = moved.try_emplace({lane, block}, 0U);
+      if (first) {
+        place->second = slots[placed++];
+        moveBlock(plan.poolLayout(), plan.geometry.layer, fixture.pool(), fixture.page(lane, block * kQsaBlockTokens),
+                  block % pageBlocks, *qsa.cache, place->second / pageBlocks, place->second % pageBlocks);
+      }
+      location = place->second;
     }
 }
 
@@ -448,9 +468,6 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
   const AttentionFixturePlan &plan = fixture.plan();
   metal::CommandGraph graph;
   if (const QsaIndexer *indexer = qsa.indexer ? &*qsa.indexer : nullptr) {
-    BlockIndexer::addProject(graph, indexer->query, indexer->key, {indexer->norm, true}, indexer->ropeCos,
-                             indexer->ropeSin, indexer->queries, indexer->keys, indexer->laneRows,
-                             {plan.lanes, plan.lanes * plan.rows, plan.rows});
     if (indexer->tree) {
       const ops::IndexerTreeRows rows{indexer->laneRows,
                                       indexer->tree,
@@ -461,14 +478,18 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
                                       kQsaTopBlocks,
                                       qsa.words,
                                       qsa.words * 32};
-      BlockIndexer::addTreePool(graph,
-                                {indexer->records, indexer->counts, indexer->laneRecords, indexer->keys,
-                                 indexer->pending},
-                                indexer->blockKeys, {indexer->norm, true}, indexer->inverseFrequencies, 1.0F, rows,
-                                plans.calibration().simdgroupMma);
+      BlockIndexer::addTreeProjectPool(graph, indexer->query, indexer->key, {indexer->norm, true}, indexer->ropeCos,
+                                       indexer->ropeSin, indexer->queries,
+                                       {indexer->records, indexer->counts, indexer->laneRecords, indexer->keys,
+                                        indexer->pending},
+                                       indexer->blockKeys, {indexer->norm, true}, indexer->inverseFrequencies, 1.0F,
+                                       rows, plans.calibration().simdgroupMma);
       BlockIndexer::addTreeSelect(graph, indexer->queries, indexer->blockKeys, indexer->scores, qsa.bitmaps,
                                   indexer->rowMasks, rows);
     } else {
+      BlockIndexer::addProject(graph, indexer->query, indexer->key, {indexer->norm, true}, indexer->ropeCos,
+                               indexer->ropeSin, indexer->queries, indexer->keys, indexer->laneRows,
+                               {plan.lanes, plan.lanes * plan.rows, plan.rows});
       const ops::IndexerSequence sequence{plan.rows, indexer->firstPositions[0], indexer->tables[0], 0,
                                           kQsaTopBlocks, qsa.words, qsa.words * 32};
       BlockIndexer::addPool(graph, {indexer->records, indexer->counts[0], indexer->keys, indexer->pending[0]},

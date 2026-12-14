@@ -5,9 +5,9 @@
 > Branch `apple7-m1-kernels` also carries fork-only server options and endpoints, described below.
 > This is a community port, not an official Inco release.
 >
-> - **M1/M2:** this branch ports [Splash 1.7.5](docs/release-notes/1.7.5.md) to Apple7/8 GPUs.
+> - **M1/M2:** this branch ports [Splash 1.8.1](docs/release-notes/1.8.1.md) to Apple7/8 GPUs.
 >   Packaged builds are listed on [the fork’s releases page](https://github.com/paperniuk/splash/releases).
-> - **On M1/M2 this build runs** the models upstream 1.7.5 loads (GGUF, including Prism ML's Ternary
+> - **On M1/M2 this build runs** the models upstream 1.8.1 loads (GGUF, including Prism ML's Ternary
 >   Bonsai `PQ2_0` and Qwen3.8-Flash-Next, and MLX checkpoints) on its own kernels, the vision
 >   encoder included. Models you already downloaded run from their folder with `--model-dir`.
 > - **Neural Engine prefill** runs on M1/M2 too: the 27B processes long prompts about 1.5x faster
@@ -90,12 +90,12 @@ still reasons briefly when asked for none.
 [Tool calls](docs/api.md#tool-calls) ·
 [API details](docs/api.md)
 
-`GET /health` always answers 200 and names the served model and build, for example
+`GET /health` answers 200 and names the served model and build, for example
 `{"status":"ok","model":"...","ready":true,"memory_pressure":"normal","build":{"version":"source","commit":"6d20e86","build_id":"..."}}`.
 `ready` and `memory_pressure` come from the last status snapshot: `false` and
 `null` until the first one arrives. `/health` never waits on the engine; a snapshot a
-second old is refreshed in the background for the next poll. `/ready` answers 503 while
-requests would be refused.
+second old is refreshed in the background for the next poll. It answers 503 only while a
+failed engine is overdue to exit. `/ready` answers 503 while requests would be refused.
 
 `build` is resolved once at startup: a release reports its version, a source checkout
 reports `source` and its short commit (`-dirty` when tracked files are modified), and
@@ -108,8 +108,7 @@ prints it without a running server: `Splash <version>` for a release,
 
 ## Models
 
-Splash supports these model families, with a matching DFlash2 draft selected
-automatically:
+Splash automatically selects a matching DFlash2 draft for each model below.
 
 | Model | GGUF example | MLX example |
 | --- | --- | --- |
@@ -122,9 +121,8 @@ automatically:
 | Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
 
 Unsloth GGUF variants span **1–8 bits**, including mixed-precision UD formats
-up to `UD-Q8_K_XL`, whose BF16 tensors load too. Whole-BF16 and F16 models are
-not supported: before downloading, the installer refuses a GGUF that holds
-most of its values in BF16, F16 or F32.
+up to `UD-Q8_K_XL`, whose BF16 tensors load too, and models stored whole in
+BF16 or F16 load as well ([16-bit weights](docs/models.md#16-bit-weights)).
 [Prism ML Ternary Bonsai 2](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf)
 and [2.5](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) are also
 supported in PQ2_0 (7.2 GB), including vision. Inkling-2-Mini also loads
@@ -141,14 +139,13 @@ Qwen3.6-35B-A3B and Inkling-2-Mini variants, and Qwen4-35B-A3B UD-Q4_K_M, run on
 [Qwen4-35B-A3B variants](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main) ·
 [Inkling-2-Mini variants](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main)
 
-GGUFs include Unsloth’s 1–8-bit variants, mixed-precision UD and NVFP4.
-Choose a quantized variant with `--model OWNER/REPO:VARIANT`. GGUFs with
-more floating-point than quantized weight values are unsupported.
+- **Weights** · Splash also supports compatible [AWQ, GPTQ, AutoRound and compressed-tensors](docs/models.md#integer-targets)
+  checkpoints, [block-scaled FP8](docs/models.md#fine-grained-fp8-targets), MXFP4, MXFP8, NVFP4 and [BF16/F16](docs/models.md#16-bit-weights).
+- **[LoRA](docs/models.md#lora-adapters)** · Add `--lora DIR` to apply a PEFT adapter without changing the base weights.
+- **[Mac app](docs/package.md#desktop-app)** · Open **…** next to a model to choose a chat template or load a LoRA adapter
+  or DFlash2 draft from disk or Hugging Face.
 
-Splash also supports NVFP4 checkpoints from NVIDIA, RadixArk and Unsloth,
-and Ternary Bonsai 2 and 2.5 with vision.
-
-[Model formats and compatibility](docs/models.md#upstream-model-loading) ·
+[All supported formats](docs/models.md#upstream-model-loading) ·
 [Models tested on 24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs)
 
 To serve local files offline, point Splash at a GGUF file or model directory:
@@ -214,7 +211,8 @@ Selected SPEED-Bench coding prompts over HTTP on M5 Pro:
 
 [Launch benchmarks](https://inco.ai/blog/splash/) ·
 [Flash-Next benchmark](https://github.com/incoai/splash/releases/tag/1.4.0) ·
-[Run benchmarks locally](docs/validate.md#local-benchmarks)
+[Run benchmarks locally](docs/validate.md#local-benchmarks) ·
+[Compare engines on your Mac](docs/validate.md#speed-against-other-engines)
 
 ### GGUF against llama.cpp
 
@@ -254,6 +252,7 @@ is ported to 1.7's decode.
 
 ## More
 
+- [What’s new in Splash 1.8.1](docs/release-notes/1.8.1.md)
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
 - [Issues and feedback](https://github.com/incoai/splash/issues)
 - [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from

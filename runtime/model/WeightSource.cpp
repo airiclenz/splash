@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -77,8 +78,8 @@ struct WeightSource::Impl {
   struct stat state{};
   uint64_t dataOffset = 0;
   WeightReads reads;
-  Impl(const std::filesystem::path &path, WeightReads reads) : path(path), reads(reads) {
-    file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  Impl(const std::filesystem::path &path, WeightReads reads, int flags = 0) : path(path), reads(reads) {
+    file = open(path.c_str(), O_RDONLY | O_CLOEXEC | flags);
     if (file < 0) fail("unable to open", path);
     if (fstat(file, &state) || (reads == WeightReads::Uncached && fcntl(file, F_NOCACHE, 1))) {
       const int error = errno;
@@ -96,6 +97,27 @@ struct WeightSource::Impl {
 
 WeightSource::WeightSource(const std::filesystem::path &path, WeightReads reads)
     : impl_(std::make_unique<Impl>(path, reads)) {}
+WeightSource::WeightSource(const std::filesystem::path &path, uint64_t maximumSnapshotBytes)
+    : impl_(std::make_unique<Impl>(path, WeightReads::Uncached, O_NONBLOCK)) {
+  if (bytes() > maximumSnapshotBytes) throw std::runtime_error("weight snapshot exceeds size limit: " + path.string());
+  // An unnamed temporary file costs no permanent heap copy and disappears
+  // with the last image that owns it. Copy only the size already admitted.
+  std::unique_ptr<std::FILE, decltype(&std::fclose)> copy(std::tmpfile(), &std::fclose);
+  if (!copy || fcntl(fileno(copy.get()), F_SETFD, FD_CLOEXEC)) fail("unable to create snapshot of", path);
+  std::array<uint8_t, 65536> buffer;
+  for (uint64_t at = 0; at < bytes();) {
+    const size_t size = std::min<uint64_t>(buffer.size(), bytes() - at);
+    readFile(at, std::span(buffer).first(size));
+    if (std::fwrite(buffer.data(), 1, size, copy.get()) != size) fail("unable to copy", path);
+    at += size;
+  }
+  checkUnchanged();
+  if (std::fflush(copy.get()) || fstat(fileno(copy.get()), &impl_->state)) fail("unable to finish snapshot of", path);
+  const int snapshot = fcntl(fileno(copy.get()), F_DUPFD_CLOEXEC, 0);
+  if (snapshot < 0) fail("unable to retain snapshot of", path);
+  close(impl_->file);
+  impl_->file = snapshot;
+}
 WeightSource::~WeightSource() = default;
 const std::filesystem::path &WeightSource::path() const noexcept { return impl_->path; }
 int WeightSource::descriptor() const noexcept { return impl_->file; }
@@ -139,7 +161,8 @@ std::shared_ptr<const WeightSource> reopenWeightSource(const WeightSource &sourc
   std::shared_ptr<WeightSource> reopened;
   try {
     reopened = std::make_shared<WeightSource>(source.path(), reads);
-  } catch (const std::system_error &) {
+  } catch (const std::runtime_error &) {
+    // The path can now name a directory. Keep reading the original file.
     return nullptr;
   }
   if (reopened->identity() != source.identity()) return nullptr;
@@ -168,13 +191,18 @@ std::optional<FileCacheSample> sampleFileCache() noexcept {
                          .floorBytes = uint64_t{floor} * pageSize};
 }
 
-bool fileCacheRoom(const FileCacheSample &sample, uint64_t bytes) noexcept {
-  return sample.normalPressure && sample.fileBackedBytes >= sample.floorBytes &&
-         sample.fileBackedBytes - sample.floorBytes >= bytes;
+bool fileCacheRoom(const FileCacheSample &sample) noexcept {
+  return sample.normalPressure && sample.fileBackedBytes >= sample.floorBytes;
 }
 
-CachedSpans::CachedSpans(std::vector<Span> spans, Sampler sampler, std::chrono::nanoseconds interval)
-    : spans_(std::move(spans)), sampler_(std::move(sampler)), interval_(interval) {
+TableFileCache tableFileCacheOf(TableFileCache asked, bool planes, uint64_t physicalMemoryBytes) noexcept {
+  return asked == TableFileCache::Auto && (!planes || physicalMemoryBytes < (uint64_t{48} << 30)) ? TableFileCache::Off
+                                                                                                   : asked;
+}
+
+CachedSpans::CachedSpans(std::vector<Span> spans, TableFileCache mode, Sampler sampler,
+                         std::chrono::nanoseconds interval)
+    : spans_(std::move(spans)), mode_(mode), sampler_(std::move(sampler)), interval_(interval) {
   for (const Span &span : spans_) bytes_ += span.bytes;
 }
 
@@ -183,28 +211,41 @@ bool CachedSpans::cached() {
   if (now >= nextSample_.load(std::memory_order_relaxed)) {
     std::unique_lock lock(sampling_, std::try_to_lock);
     if (lock && now >= nextSample_.load(std::memory_order_relaxed)) {
-      const bool kept = cached_.load(std::memory_order_relaxed);
       const std::optional<FileCacheSample> sample = sampler_();
-      const bool room = sample && fileCacheRoom(*sample, bytes_);
-      cached_.store(room, std::memory_order_relaxed);
-      if (kept && !room) drop();
+      cached_.store(sample && sample->normalPressure && (mode_ == TableFileCache::On || fileCacheRoom(*sample)),
+                    std::memory_order_relaxed);
+      samples_.fetch_add(1, std::memory_order_relaxed);
+      if (sample) {
+        if (!sample->normalPressure && !pressed_ && drop()) drops_.fetch_add(1, std::memory_order_relaxed);
+        pressed_ = !sample->normalPressure;
+      }
       nextSample_.store((AwakeClock::now() + interval_).time_since_epoch().count(), std::memory_order_relaxed);
     }
   }
   return cached_.load(std::memory_order_relaxed);
 }
 
-void CachedSpans::drop() const noexcept {
+CachedSpansStats CachedSpans::stats() const noexcept {
+  return {bytes_, cached_.load(std::memory_order_relaxed), samples_.load(std::memory_order_relaxed),
+          drops_.load(std::memory_order_relaxed)};
+}
+
+bool CachedSpans::drop() const noexcept {
   const uint64_t page = static_cast<uint64_t>(getpagesize());
+  bool dropped = true;
   for (const Span &span : spans_) {
     if (!span.file || !span.bytes) continue;
     const uint64_t first = span.offset / page * page;
     const uint64_t length = span.offset + span.bytes - first;
     void *mapped = mmap(nullptr, length, PROT_READ, MAP_SHARED, span.file->descriptor(), static_cast<off_t>(first));
-    if (mapped == MAP_FAILED) continue;
-    msync(mapped, length, MS_INVALIDATE);
+    if (mapped == MAP_FAILED) {
+      dropped = false;
+      continue;
+    }
+    dropped = msync(mapped, length, MS_INVALIDATE) == 0 && dropped;
     munmap(mapped, length);
   }
+  return dropped;
 }
 
 void SourceTensor::read(uint64_t at, std::span<uint8_t> destination, SourceRead read) const {

@@ -105,8 +105,9 @@ ops::AttentionPlan planOf(kv::ChunkedPrefillParams sequence, uint32_t queryHeads
 // A layout's format as its kernels' names hold it.
 std::string kernelPrefix(kv::Layout layout) { return std::string(kv::formatFacts(layout.format)->kernelPrefix); }
 
-// A layout's split or reduce pipeline.
-std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
+// A layout's split or reduce pipeline; a sparse split of verify lanes
+// (`halves`: each at most two tiles) runs in parts, the _halves kernels.
+std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout, bool halves = false) {
   const bool sparse = selectsBlocks(layout);
   // The kernels of four KV heads, the first compiled, have no suffix; a
   // sparse geometry's, which reads token-major values, end in _vt.
@@ -116,14 +117,15 @@ std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
   const std::string format = kernelPrefix(layout) + "_";
   const std::string sgf = gTile == ops::AttentionTile::Register ? "_sgf" : "";
   return "attention_" +
-         (split ? format + (sparse ? "sparse" : "split") + sgf : std::string(sparse ? "sparse_reduce" : "reduce")) +
+         (split ? format + (sparse ? (halves ? "sparse_halves" : "sparse") : "split") + sgf
+                : std::string(sparse ? "sparse_reduce" : "reduce")) +
          suffix;
 }
 
 // The split that reads a sparse layout's listed blocks where their locations
-// name (ops::AttentionBlocks::locations).
-std::string locatedSplitName(uint32_t queryHeads, kv::Layout layout) {
-  return "attention_" + kernelPrefix(layout) + "_sparse_located" +
+// name (ops::AttentionBlocks::locations), of verify lanes or not.
+std::string locatedSplitName(uint32_t queryHeads, kv::Layout layout, bool halves) {
+  return "attention_" + kernelPrefix(layout) + (halves ? "_sparse_located_halves" : "_sparse_located") +
          (gTile == ops::AttentionTile::Register ? "_sgf" : "") + "_kv" + std::to_string(layout.kvHeads) + "_g" +
          std::to_string(queryHeads / layout.kvHeads) + "_vt";
 }
@@ -137,11 +139,13 @@ std::string locatedSplitName(uint32_t queryHeads, kv::Layout layout) {
 // dispatch, workspace and grids are its tiles'.
 void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
-  const std::string split = pipelineName(true, queryHeads, layout), reduce = pipelineName(false, queryHeads, layout);
+  const std::string reduce = pipelineName(false, queryHeads, layout);
   for (uint32_t rows = 1; rows <= 2048; ++rows)
     for (const uint32_t history : {0U, 4000U, 8192U, 32768U, 131072U, 1'000'000U}) {
       const auto plan = planOf(sequenceOf(history, rows), queryHeads, layout);
       const uint32_t tiles = kv::attentionTiles(rows), splits = test::attentionSplits(rows, history, sparse);
+      const bool halves = sparse && gTile != ops::AttentionTile::Register && rows <= SPLASH_TARGET_VERIFY_ROWS;
+      const std::string split = pipelineName(true, queryHeads, layout, halves);
       require(plan.sequences().size() == 1 && plan.sequences()[0].rows == rows &&
                   plan.sequences()[0].historyTokens == history && plan.sequences()[0].firstTile == 0 &&
                   plan.sequences()[0].splits == splits,
@@ -152,7 +156,9 @@ void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
       const auto groups = plan.splitGroups(dispatch), reduceGroups = plan.reduceGroups(dispatch);
       require(dispatch.sequences == 1 && dispatch.tiles == tiles && dispatch.splits == splits &&
                   dispatch.slots == tiles * splits &&
-                  (sparse ? groups.x == layout.kvHeads * splits && groups.y == tiles && groups.z == 1
+                  plan.sparseParts() == (halves ? SPLASH_SPARSE_VERIFY_PARTS : 1) &&
+                  (sparse ? groups.x == layout.kvHeads * plan.sparseParts() * splits && groups.y == tiles &&
+                                groups.z == 1
                           : groups.x == layout.kvHeads * tileParts(queryHeads, layout) && groups.y == tiles &&
                                 groups.z == splits) &&
                   reduceGroups.x == layout.kvHeads && reduceGroups.y == 8 * queryHeads / layout.kvHeads &&
@@ -198,6 +204,31 @@ void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
           std::array{8U, 1'000'000U, 512U, 86U}, std::array{1U, 131'072U, 2048U, 43U}})
       require(selectedPlan(history, rows, selected).sequences()[0].splits == splits,
               "sparse selectedBlocks split count disagrees");
+    // On a device of known cores a verify step's sparse tiles share four
+    // threadgroups a core of two parts each over the KV heads, at least one
+    // split a tile and at most the splits each takes alone: a lane of eight
+    // rows 16 of its 32 on 16 cores and all 32 on 32, two lanes 8, a lane of
+    // 16 rows 8 a tile of its 16 on 16 cores; a 64-row chunk keeps its 4.
+    const auto onCores = [&](std::span<const kv::ChunkedPrefillParams> sequences, uint32_t cores) {
+      ops::AttentionCalibration row = kApple10Row;
+      row.cores = cores;
+      return ops::PagedAttention::plan(sequences, queryHeads, layout, row, kBf16,
+                                       ops::PagedAttention::workspace(4 * ops::kAttentionSequenceSplits, queryHeads,
+                                                                      layout),
+                                       {.selectedBlocks = 512});
+    };
+    const uint32_t heads = layout.kvHeads;
+    for (const auto [rows, lanes, cores, splits] :
+         {std::array{8U, 1U, 16U, 32U / heads}, std::array{8U, 1U, 32U, std::min(32U, 64U / heads)},
+          std::array{8U, 2U, 16U, 16U / heads}, std::array{16U, 1U, 16U, 16U / heads},
+          std::array{16U, 1U, 32U, std::min(16U, 32U / heads)}, std::array{64U, 1U, 16U, 4U}}) {
+      const std::vector<kv::ChunkedPrefillParams> sequences(lanes, sequenceOf(4096, rows));
+      const auto plan = onCores(sequences, cores);
+      for (const ops::AttentionPlan::Sequence &sequence : plan.sequences())
+        require(sequence.splits == splits, "a sparse step's splits do not fill four threadgroups a core: " +
+                                               std::to_string(rows) + " rows, " + std::to_string(lanes) +
+                                               " lanes, " + std::to_string(cores) + " cores");
+    }
   }
 }
 
@@ -366,19 +397,24 @@ void checkWindowPieces() {
 // 7 after 832 tokens and 8 after 833. BF16 pages, selected blocks and int8
 // activations off never do.
 void checkInt8Queries(uint32_t queryHeads, kv::Layout layout) {
-  const std::string split = pipelineName(true, queryHeads, layout);
-  std::string int8Split = split;
-  if (layout.format == kv::Format::Int8 && !selectsBlocks(layout)) int8Split.replace(int8Split.find("q8_"), 3, "q8q_");
+  // Verify lanes alone run a sparse split in parts.
+  const bool sparse = selectsBlocks(layout);
+  const std::string split = pipelineName(true, queryHeads, layout), lanes = pipelineName(true, queryHeads, layout, sparse);
+  std::string int8Split = split, int8Lanes = lanes;
+  if (layout.format == kv::Format::Int8 && !sparse) {
+    int8Split.replace(int8Split.find("q8_"), 3, "q8q_");
+    int8Lanes = int8Split;
+  }
   constexpr ops::AttentionCalibration fromEight = attentionRow(8);
   const auto after = [&](std::vector<kv::ChunkedPrefillParams> sequences, ops::Int8Activations int8) {
     return planOf(sequences, queryHeads, layout, int8, 4 * ops::kAttentionSequenceSplits, fromEight).splitPipeline();
   };
-  require(after({sequenceOf(7160, 8)}, kInt8) == split &&
-              after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kInt8) == int8Split &&
+  require(after({sequenceOf(7160, 8)}, kInt8) == lanes &&
+              after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kInt8) == int8Lanes &&
               after({sequenceOf(832, 64)}, kInt8) == split && after({sequenceOf(833, 64)}, kInt8) == int8Split &&
               after({sequenceOf(832, 64), sequenceOf(7161, 8)}, kInt8) == int8Split,
           "INT8 queries do not follow the pages the longest split reads");
-  require(after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kBf16) == split && after({sequenceOf(833, 64)}, kBf16) == split,
+  require(after({sequenceOf(7160, 8), sequenceOf(7161, 8)}, kBf16) == lanes && after({sequenceOf(833, 64)}, kBf16) == split,
           "INT8 queries ran with int8 activations off");
 }
 
@@ -1964,7 +2000,7 @@ void attentionBlocks(metal::MetalBackend &backend) {
         attend(located, {listBuffer, counts, listStride, first, locations, locationPages});
         const metal::ComputeDispatch &split = located.dispatches()[0];
         require(bindsLists(split, located.dispatches()[1], 2) && split.buffers[8 + SPLASH_MAXIMUM_BATCH_WIDTH].buffer.sameView(locations) &&
-                    split.buffers[9 + SPLASH_MAXIMUM_BATCH_WIDTH].buffer.sameView(locationPages) && split.pipelineName == locatedSplitName(queryHeads, layout),
+                    split.buffers[9 + SPLASH_MAXIMUM_BATCH_WIDTH].buffer.sameView(locationPages) && split.pipelineName == locatedSplitName(queryHeads, layout, plan.sparseParts() > 1),
                 "a located split does not bind its lists' locations and their pages before its parameters");
         rejects([&] { attend(refused, {listBuffer, counts, listStride, first, locations, {}}); },
                 "attention block locations need their pages", "block locations without pages were taken");
@@ -2445,19 +2481,22 @@ void checkDecodeLaw() {
 // compiles it, with fast math (kv_nvfp4_test.metal): the scale byte of a
 // block whose largest magnitude is each BF16 (0x7F for the non-finite ones),
 // the code of each BF16 at each scale byte, and the 16 values of each scale
-// byte (0x7F's NaN).
+// byte (0x7F's NaN), as BF16 and as the sparse register tile's half in both
+// its orders, every code in every place of a block.
 void checkNvfp4Codec(metal::MetalBackend &backend) {
   namespace nvfp4 = test::nvfp4;
   constexpr uint32_t kValues = 65536, kScales = 126;
   const metal::MetalBuffer values = allocate(backend, kValues * sizeof(uint16_t)),
                            scales = allocate(backend, kValues), codes = allocate(backend, uint64_t{kValues} * kScales),
-                           expanded = allocate(backend, 128 * 16 * sizeof(uint16_t));
+                           expanded = allocate(backend, 128 * 16 * sizeof(uint16_t)),
+                           halves = allocate(backend, 128 * 16 * 32 * sizeof(uint16_t));
   auto *bits = static_cast<uint16_t *>(values.contents());
   for (uint32_t value = 0; value < kValues; ++value) bits[value] = uint16_t(value);
   metal::CommandGraph graph;
   graph.add("test_nvfp4_scale", {values, scales}, {kValues * 16 / 256, 1, 1}, {256, 1, 1});
   graph.add("test_nvfp4_code", {codes}, {kValues / 256, kScales, 1}, {256, 1, 1});
   graph.add("test_nvfp4_expand", {expanded}, {1, 1, 1}, {128, 1, 1});
+  graph.add("test_sparse_nvfp4_expand", {halves}, {1, 128, 1}, {16, 1, 1});
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
   const auto *scaleBytes = static_cast<const uint8_t *>(scales.contents());
   for (uint32_t value = 0; value < kValues; ++value) {
@@ -2487,8 +2526,30 @@ void checkNvfp4Codec(metal::MetalBackend &backend) {
               "NVFP4 read of code " + std::to_string(code) + " at scale byte " + std::to_string(scale) +
                   " is not its exact value");
     }
-  std::cout << "NVFP4 codec: every block maximum's scale, every value's code at every scale, every code's read "
-               "PASS\n";
+  // Word 4i + j of a block's half expansion holds dimensions 8i + j and
+  // 8i + j + 4 in the values' order, and 8i + p and 8i + p + 2, p = 0, 1, 4,
+  // 5 for j = 0..3, in the keys' step order.
+  const auto *halfBits = static_cast<const uint16_t *>(halves.contents());
+  for (uint32_t scale = 0; scale < 128; ++scale)
+    for (uint32_t rotation = 0; rotation < 16; ++rotation)
+      for (uint32_t order = 0; order < 2; ++order)
+        for (uint32_t word = 0; word < 8; ++word)
+          for (uint32_t part = 0; part < 2; ++part) {
+            const uint32_t i = word / 4, j = word % 4;
+            const uint32_t dimension =
+                order == 0 ? 8 * i + j + 4 * part : 8 * i + std::array{0U, 1U, 4U, 5U}[j] + 2 * part;
+            const uint32_t code = (dimension + rotation) % 16;
+            const double expected = nvfp4::valueOf(uint8_t(code), uint8_t(scale));
+            const _Float16 actual = std::bit_cast<_Float16>(halfBits[(16 * scale + rotation) * 32 + 16 * order +
+                                                                     2 * word + part]);
+            require(std::isnan(expected) ? std::isnan(float(actual))
+                                         : double(actual) == expected && std::signbit(float(actual)) == bool(code & 8),
+                    "sparse NVFP4 half expansion (" + std::string(order ? "step" : "value") + " order) of code " +
+                        std::to_string(code) + " at dimension " + std::to_string(dimension) + ", scale byte " +
+                        std::to_string(scale) + ", is not its exact value");
+          }
+  std::cout << "NVFP4 codec: every block maximum's scale, every value's code at every scale, every code's read, "
+               "every code's sparse half expansion in both orders PASS\n";
 }
 
 // The store of NVFP4 pages (splash_store_kv_slot) of rows whose blocks hold,

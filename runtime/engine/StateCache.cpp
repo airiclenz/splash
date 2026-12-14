@@ -215,7 +215,7 @@ bool StateCache::publishStateToDisk(uint64_t kvBlock, const StateWriter &write,
 
 StateCheckpoint StateCache::checkpointState(uint64_t kvBlock) const noexcept {
   const auto found = entries_.find(kvBlock);
-  if (found == entries_.end() || !found->second.checkpoint)
+  if (found == entries_.end() || found->second.invalid || !found->second.checkpoint)
     return {};
   return {kvBlock, found->second.publication};
 }
@@ -547,7 +547,7 @@ bool StateCache::candidate(uint64_t kvBlock, const Entry &target) const noexcept
 
 KvCache::StateMarks StateCache::marks(uint64_t kvBlock, const Entry &target) const noexcept {
   using Keep = KvCache::Keep;
-  const bool used = inUse(kvBlock) && !target.invalid;
+  const bool used = target.pins || (inUse(kvBlock) && !target.invalid);
   // A RAM copy a reclaim may take without a disk copy leaves through a write
   // where the tier can take one, and else with no copy: in neither case
   // does it need its KV as it is.
@@ -778,6 +778,12 @@ StateCache::Entry &StateCache::entry(uint64_t kvBlock) {
   return found->second;
 }
 
+uint64_t StateCache::nextPublication() {
+  if (publicationSerial_ == std::numeric_limits<uint64_t>::max())
+    throw std::overflow_error("composite state publication identity overflowed");
+  return ++publicationSerial_;
+}
+
 StateCache::Entry &StateCache::entryFor(uint64_t kvBlock) {
   auto found = entries_.find(kvBlock);
   if (found != entries_.end())
@@ -786,7 +792,7 @@ StateCache::Entry &StateCache::entryFor(uint64_t kvBlock) {
   fresh.ramNode = RecencyOrder::allocate();
   fresh.diskNode = RecencyOrder::allocate();
   fresh.writeNode = RecencyOrder::allocate();
-  fresh.publication = publications_ + 1;
+  fresh.publication = nextPublication();
   Entry &placed = entries_.emplace(kvBlock, std::move(fresh)).first->second;
   kv_.countState(kvBlock, true, inUse(kvBlock));
   reindex(kvBlock, placed);
@@ -797,14 +803,16 @@ StateCache::Entry &StateCache::publicationEntry(uint64_t kvBlock, bool checkpoin
   const bool fresh = !entries_.contains(kvBlock);
   Entry &entry = entryFor(kvBlock);
   // A condemned entry gives up whatever copies it still holds; its readers
-  // keep their own handle to them. The state published over it is a new
-  // publication, so a handle to the condemned one cannot retire it; the
-  // callers check the count for overflow and advance it after.
+  // keep their own handle to them.
   if (entry.invalid) {
+    const uint64_t publication = nextPublication();
     discardRam(kvBlock, entry);
     discardDisk(kvBlock, entry);
+    // Readers still pin this entry. Their checkpoint handles must not
+    // retire the new publication, nor does it inherit a reply's priority.
+    entry.publication = publication;
+    entry.reply = Reply::None;
     entry.invalid = false;
-    entry.publication = publications_ + 1;
   }
   const bool disposable = checkpoint && !inUse(kvBlock);
   if (fresh && disposable) {

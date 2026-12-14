@@ -130,12 +130,19 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   bool shardedSelection = true;
   // The most rows of its decode steps (ExecutionLimits::stepRows).
   [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes); }
+  // The largest rank of the LoRA adapter its weights carry, zero without one:
+  // a family that applies adapters plans its fp32 low-rank scratch rows by it.
+  uint32_t loraRank = 0;
   // The format of the sparse MoE blocks' routers, which their plans follow
   // (ops::moeRouterFormat).
   uint32_t moeRouterFormat = ops::QuantizedSegment::kFloat32;
   // Whether the blocks' experts take the int8 prefill passes: their routing
   // and formats (ops::moeInt8Experts), and resident (RuntimeGeometry::from).
   bool moeInt8Experts = false;
+  // Whether a runtime LoRA adapter updates a block's shared expert, which the
+  // target then runs as a dense FFN beside the MoE passes on scratch rows of
+  // its own (Qwen4ExpTarget::addPrefillExperts, model/LoraAdapter.hpp).
+  bool sharedExpertLora = false;
   // The blocks' shape as their plans take it.
   [[nodiscard]] ops::MoeShape moeShape() const noexcept {
     ops::MoeShape shape = moeBlockShape();

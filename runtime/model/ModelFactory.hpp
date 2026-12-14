@@ -47,17 +47,20 @@ using TargetWeights =
 // ExpertStoreOptions, --expert-memory). Other models load as without them.
 // Streamed weights read on `readers`, the engine's one pool of SSD readers,
 // which KV reads share. The target's 16-bit projections load as `weights`
-// says (gguf::float16Planes, --weights). With tableFileCache, a streamed MLX
-// table reads its scales and biases through the file cache while the host
-// has room for them (SparseRowStoreOptions::fileCache, --ple-file-cache).
+// says (gguf::float16Planes, --weights). A streamed table reads its rows as
+// tableFileCache asks of its format on this Mac (tableFileCacheOf,
+// SparseRowStoreOptions::fileCache, --ple-file-cache).
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
-  bool tableFileCache = false;
+  TableFileCache tableFileCache = TableFileCache::Auto;
   uint64_t expertMemoryBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  // Reuse the sizing pass's snapshot (including an absent sidecar); without
+  // that pass a direct Inkling load discovers the adapter itself.
+  std::optional<Inkling2LoopAdapter> adapter = {};
 };
 
 struct LoadedModel final {
@@ -209,7 +212,8 @@ loadModel(metal::MetalBackend &backend,
                                                        const ModelDescriptor &descriptor,
                                                        uint64_t streamedTableBytes,
                                                        std::shared_ptr<SsdReaders> readers,
-                                                       gguf::Float16Weights weights);
+                                                       gguf::Float16Weights weights,
+                                                       std::optional<Inkling2LoopAdapter> adapter = {});
 
 // The FFN layers of a target whose every layer's FFN is dense (denseFfn),
 // which the prefill FFN's Neural Engine split (ops::AneFfn) may take; none
