@@ -1411,7 +1411,10 @@ void testAPooledLaneNeedsItsOwnKvWhileTheHostIsShort() {
     h.model.decodeFinishes = false;
     h.model.laneFootprintBytes = 384;
     h.model.statesLacked = [] { return std::nullopt; };
-    h.engine.submit(waitRequest(100, unrelated ? 8199 : 2304, 10, 1));
+    // 6375 tokens keep one checkpoint: their replay point at 6368 is too near
+    // the one at 4096 for a tail checkpoint. One more idle state would be all
+    // the host's pass takes before it waits for the release to settle.
+    h.engine.submit(waitRequest(100, unrelated ? 6375 : 2304, 10, 1));
     h.runUntilIdle();
     if (unrelated)
       require(h.cache.snapshot().stateCache.checkpointEntries == 1, "the unrelated checkpoint is missing");

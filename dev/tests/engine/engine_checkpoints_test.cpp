@@ -98,8 +98,10 @@ void testRecoveryCostUsesOnlyUncoveredPages() {
   }
 }
 
-// A 15,975-token prompt beside eight idle 513-token conversations, one lane
-// and room for its KV but not its checkpoints too.
+// A 14,375-token prompt beside eight idle 513-token conversations, one lane
+// and room for its KV but not its checkpoints too. Its replay point at 14368
+// is too near its checkpoint at 12288 for a tail checkpoint between them, so
+// that checkpoint is the lane's own when the replay point is published.
 struct PromptGrowth final {
   PromptGrowth()
       : h({.pages = 2048, .pageBytes = 1, .extentPages = 64, .memory = test::FakeMemory::Config{},
@@ -119,7 +121,7 @@ struct PromptGrowth final {
     h.engine.submit(std::move(turn));
   }
   test::EngineHarness h;
-  const std::vector<uint32_t> prompt = std::vector<uint32_t>(15975, 9);
+  const std::vector<uint32_t> prompt = std::vector<uint32_t>(14375, 9);
 };
 
 // A state that saves the last 32 reply tokens must not displace 12K
@@ -134,7 +136,7 @@ void testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix() {
     const auto start = h.model.prefillRows;
     growth.submit(9, prompt, 35);
     if (waiting) {
-      h.runUntil([&] { return h.engine.commandInFlight() && h.model.prefillRows >= start + 15968; },
+      h.runUntil([&] { return h.engine.commandInFlight() && h.model.prefillRows >= start + 14368; },
                  "the replay command was not submitted");
       growth.submit(10, std::vector<uint32_t>(513, 5), 1);
       h.runUntil([&] {
@@ -149,7 +151,7 @@ void testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix() {
       h.runUntilIdle();
       growth.submit(11, prompt, 35);
       h.runUntilIdle();
-      require(h.events.starts.back() == 15968, "the replay state was not retained");
+      require(h.events.starts.back() == 14368, "the replay state was not retained");
       std::fill(prompt.end() - 64, prompt.end(), 10);
       growth.submit(12, prompt, 1);
       h.runUntilIdle();
@@ -178,7 +180,7 @@ void testAReplayPointWaitingForALandingTakesTheCheckpoint() {
       [&](std::span<const uint64_t> ids) { return h.cache.returningFor(ids); });
   const auto start = h.model.prefillRows;
   growth.submit(9, growth.prompt, 35);
-  h.runUntil([&] { return h.engine.commandInFlight() && h.model.prefillRows >= start + 15968; },
+  h.runUntil([&] { return h.engine.commandInFlight() && h.model.prefillRows >= start + 14368; },
              "the replay command was not submitted");
   landing = true;
   static_cast<void>(h.engine.tick(h.now()));
@@ -189,7 +191,7 @@ void testAReplayPointWaitingForALandingTakesTheCheckpoint() {
           "the replay point waited for a landing and was lost");
   growth.submit(11, growth.prompt, 1);
   h.runUntilIdle();
-  require(h.events.starts.back() == 15968 && h.events.failedCount == 0 && h.memory->peak() <= 1408,
+  require(h.events.starts.back() == 14368 && h.events.failedCount == 0 && h.memory->peak() <= 1408,
           "the repeat did not resume from the replay point");
 }
 
@@ -198,9 +200,10 @@ void testAReplayPointWaitingForALandingTakesTheCheckpoint() {
 void testFirstReplyPageLeavesRoomForPromptEdits() {
   for (const bool spare : {false, true}) {
     for (const uint32_t output : {35u, 96u}) {
-      // Four unrelated states, a checkpoint and the prompt state, a 256-byte
-      // lane and 272 bytes of KV. With room for one more state, keep both.
-      const uint64_t limit = 256 + 272 + (6 + spare) * State().bytes();
+      // Four unrelated states, a checkpoint, the tail checkpoint and the
+      // prompt state, a 256-byte lane and 272 bytes of KV. With room for one
+      // more state, keep them all.
+      const uint64_t limit = 256 + 272 + (7 + spare) * State().bytes();
       test::EngineHarness h({.pages = 512, .pageBytes = 1, .extentPages = 16,
                              .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = limit}});
       h.model.laneFootprintBytes = 256;
@@ -227,10 +230,15 @@ void testFirstReplyPageLeavesRoomForPromptEdits() {
       require(h.cache.lookup(reply, {}).resumeBoundary() >= next,
               "a reply failed to use available space or to advance beyond its first page");
       if (output == 35) {
+        // An edit below the tail checkpoint at 7936 needs the one at 4096.
+        auto below = prompt;
+        std::fill(below.end() - 320, below.end(), 12);
+        require(h.cache.probe(below, {}).cachedTokens() == 4096,
+                "the first reply page displaced the checkpoint before the tail");
         std::fill(prompt.end() - 64, prompt.end(), 11);
         h.engine.submit(h.request(7, prompt));
         h.runUntilIdle();
-        require(h.events.startsFound.back().prefixTokens == 8128 && h.events.starts.back() == 4096,
+        require(h.events.startsFound.back().prefixTokens == 8128 && h.events.starts.back() == 7936,
                 "the first reply page displaced the last checkpoint before a prompt edit");
       }
       require(!h.events.failedCount && h.memory->peak() <= limit, "a turn failed or exceeded its budget");
