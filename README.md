@@ -141,6 +141,7 @@ Qwen3.6-35B-A3B and Inkling-2-Mini variants, and Qwen4-35B-A3B UD-Q4_K_M, run on
 
 - **Weights** · Splash also supports compatible [AWQ, GPTQ, AutoRound and compressed-tensors](docs/models.md#integer-targets)
   checkpoints, [block-scaled FP8](docs/models.md#fine-grained-fp8-targets), MXFP4, MXFP8, NVFP4 and [BF16/F16](docs/models.md#16-bit-weights).
+  Qwen4-35B-A3B also loads [oQh v2](docs/models.md#oqh-v2) checkpoints.
 - **[LoRA](docs/models.md#lora-adapters)** · Add `--lora DIR` to apply a PEFT adapter without changing the base weights.
 - **[Mac app](docs/package.md#desktop-app)** · Open **…** next to a model to choose a chat template or load a LoRA adapter
   or DFlash2 draft from disk or Hugging Face.
@@ -252,7 +253,7 @@ is ported to 1.7's decode.
 
 ## More
 
-- [What’s new in Splash 1.8.1](docs/release-notes/1.8.1.md)
+- [What’s new in Splash 1.8.2](docs/release-notes/1.8.2.md)
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
 - [Issues and feedback](https://github.com/incoai/splash/issues)
 - [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from

@@ -767,6 +767,37 @@ void chainedMoeSteps() {
   }
 }
 
+// A model with trellis (oQh) blocks plans every MoE block on one shape, whose
+// decode steps' 8-row tiles become 16-row ones (selectMoe). Apple7/8's MMA
+// passes have 8- and 32-row kernels only, so the blocks of such a model run on
+// the staged tiles, as upstream's do; without trellis blocks the plans keep
+// their MMA tiles.
+void trellisMoeTiles() {
+  for (const auto [family, cores] : kDevices) {
+    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    model::forEachFamily([&](const auto &f) {
+      if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
+      for (const bool trellis : {false, true}) {
+        MoeShape shape = f.moeBlockShape();
+        shape.trellisExperts = trellis;
+        for (const StepKind step : {StepKind::Decode, StepKind::Prefill})
+          for (uint32_t rows = 1; rows <= 2 * kMaximumDecodeTileRows; ++rows) {
+            const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, step).configuration();
+            const bool mmaTile = c.expertTile == MoeExpertTile::M8 || c.expertTile == MoeExpertTile::M32;
+            test::require(c.ggufTile != MoeGgufTile::Mma || (mmaTile && !trellis),
+                          std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) +
+                              (trellis ? " with trellis blocks" : "") + ": " + std::to_string(rows) +
+                              " rows plan MMA passes on " + std::to_string(unsigned(c.expertTile)) +
+                              "-row tiles, which have no kernel");
+            if (!trellis && family < 9)
+              test::require(c.ggufTile == MoeGgufTile::Mma, std::string(f.family) +
+                                                                ": an Apple7/8 plan without trellis blocks left its MMA tiles");
+          }
+      }
+    });
+  }
+}
+
 std::string describe(const MoePlan &plan) {
   const MoeConfig c = plan.configuration();
   std::ostringstream line;
@@ -1430,8 +1461,10 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
 // MoE target's plan (MoeConfig) and whether it is narrow (MoePlan::narrow),
 // and a target's message gates' group of rows (MessageGate::groupRows),
 // block residual mixes' launch (BlockResidualMix::rowKernels), relative
-// attention's tile (RelativeAttention::decodeTileRows) and hyper-connection
-// mix norms' kernel (ExecutionPlans::hyperNormGroupRows), each width's classes;
+// attention's tile (RelativeAttention::decodeTileRows), hyper-connection mix
+// norms' kernel (ExecutionPlans::hyperNormGroupRows) and, of the family whose
+// checkpoints may be oQh, an oQh projection's kernel rows (trellisKernelRows),
+// each width's classes;
 // and a MoE target's classes, its tables the most points, fit the startup
 // runway its start measures them on. Adds each class that holds a change,
 // and each start whose runway does not hold them, to `misses`.
@@ -1535,6 +1568,10 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
         if (family.blockResidualMixes()) check("block residual mixes" + at, classes, mixLaunch);
         if (family.hyperConnected()) check("hyper norms" + at, classes, normGroup);
         if (attends) attentionTilesHold(at, classes, lanes);
+        // The family whose checkpoints may be oQh: a class holds one kernel of
+        // an oQh projection, which its tile's rows name.
+        if (f == "Qwen4-35B-A3B")
+          check("trellis kernels" + at, classes, [](uint32_t rows) { return trellisKernelRows(rows); });
       }
       // A start of any lanes measures its lane counts' steps of these
       // classes on the least startup runway its extents give it, from page 5
@@ -1769,6 +1806,10 @@ int main(int argc, char **argv) {
     chainedMoeSteps();
     std::cout << "PASS kernel selection: a MoE decode step of up to 64 rows chains its passes in one K partition "
                  "count, the down pass's where the law splits them differently, on 8-row tiles up to 32 rows, on "
+              << std::size(kDevices) << " devices\n";
+    trellisMoeTiles();
+    std::cout << "PASS kernel selection: a MoE plan takes MMA passes only on 8- and 32-row tiles and without trellis "
+                 "blocks, on "
               << std::size(kDevices) << " devices\n";
     std::vector<std::string> misses;
     for (const auto [family, cores] : kDevices)
