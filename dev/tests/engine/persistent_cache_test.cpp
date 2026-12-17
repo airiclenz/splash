@@ -2271,6 +2271,32 @@ void testBudgetWaitDropsOnlyGonePoints() {
           "a live point was lost on refill");
 }
 
+// A kept rolling checkpoint is never an ordinary point. One that fell due
+// while the budget was spent still waits when a later point is published.
+void testDueSecondaryPointOutlivesALaterPublish() {
+  test::WriteBudget budget;
+  Process process(true, 6 * kStridePages, budget.budget);
+  process.shelf->writeBudget = budget.budget;
+  WriteBehind writes(process.cache);
+  budget.spend();
+  const uint64_t kept = process.cachePrompt(1, promptOf(1000, kStridePages)).back();
+  process.publish(kept, true);
+  process.cache.markSecondaryCheckpoint(kept);
+  writes.published(kept, WriteBehind::kMinimumTokens, budget.now, PersistPoint::Secondary);
+  land(process, writes, budget.now);
+  require(process.cache.secondaryCheckpoint(kept) && !process.cache.keepDuePoint(kept) &&
+              writes.snapshot().waiting == 1,
+          "the secondary point did not wait for the budget");
+  const uint64_t later = process.cachePrompt(2, promptOf(10000, kStridePages), {}, {kStridePages - 1}).back();
+  writes.published(later, WriteBehind::kMinimumTokens, budget.now);
+  require(writes.snapshot().waiting == 2 && !writes.snapshot().unneeded,
+          "a later publish dropped the due secondary point");
+  budget.refill();
+  land(process, writes, budget.now);
+  require(writes.snapshot().durable == 2 && process.cache.pointLanded(kept) && process.cache.pointLanded(later),
+          "the secondary point was not written on refill");
+}
+
 void testGonePointSettlesItsPartialCopy() {
   test::WriteBudget budget;
   Process process(true, budget.budget);
@@ -2878,6 +2904,7 @@ int main() {
     testPointsThatWaitedAreCopiedAStrideApart();
     testLastKvWriteCanDelayTheState();
     testBudgetWaitDropsOnlyGonePoints();
+    testDueSecondaryPointOutlivesALaterPublish();
     testGonePointSettlesItsPartialCopy();
     testWritesKeepToTheWriteBudget();
     testPointsWaitForTheTier();
