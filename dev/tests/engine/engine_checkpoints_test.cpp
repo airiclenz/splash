@@ -103,9 +103,11 @@ void testRecoveryCostUsesOnlyUncoveredPages() {
 // is too near its checkpoint at 12288 for a tail checkpoint between them, so
 // that checkpoint is the lane's own when the replay point is published.
 struct PromptGrowth final {
+  // No slack: a state more, and publishing the replay point trades nothing.
+  static constexpr uint64_t limit = 1344;
   PromptGrowth()
       : h({.pages = 2048, .pageBytes = 1, .extentPages = 64, .memory = test::FakeMemory::Config{},
-           .limits = {.limitBytes = 1408}, .shape = [](Executor &e) { e.maximumLanes = 1; }}) {
+           .limits = {.limitBytes = limit}, .shape = [](Executor &e) { e.maximumLanes = 1; }}) {
     h.model.laneFootprintBytes = 256;
     h.model.decodeFinishes = false;
     h.model.firstTokens = true;
@@ -157,7 +159,7 @@ void testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix() {
       h.runUntilIdle();
       require(h.events.starts.back() == 12288, "an edited prompt lost its intermediate state");
     }
-    require(h.events.failedCount == 0 && h.memory->peak() <= 1408, "the memory limit was not respected");
+    require(h.events.failedCount == 0 && h.memory->peak() <= PromptGrowth::limit, "the memory limit was not respected");
   }
 }
 
@@ -191,7 +193,7 @@ void testAReplayPointWaitingForALandingTakesTheCheckpoint() {
           "the replay point waited for a landing and was lost");
   growth.submit(11, growth.prompt, 1);
   h.runUntilIdle();
-  require(h.events.starts.back() == 14368 && h.events.failedCount == 0 && h.memory->peak() <= 1408,
+  require(h.events.starts.back() == 14368 && h.events.failedCount == 0 && h.memory->peak() <= PromptGrowth::limit,
           "the repeat did not resume from the replay point");
 }
 
