@@ -1,0 +1,19 @@
+Verification of the 1.8.2 sync (699e96c0, e1dcdb8f, 483c0659), M2 Pro (Apple8, 16-core),
+macOS 27.3, Xcode 27.0, live server stopped, Seqcom idle:
+
+- make all, check-source, check-native-cpu (engine-sim 14/0), check-python, check-app
+  (312 tests), test-sanitizers-metal (metal-backend 69/0): pass.
+- test-engine-metal, each of its 61 commands run alone: 45 pass under
+  MTL_SHADER_VALIDATION=1. The other 16 fail under validation only, each at the MPP
+  pipeline paperniuk #179 names ("expression could not be resolved to a constant at
+  device compile time", macOS 27.3 on Apple7/8; the 1.8.1 package fails the same way);
+  all 16 pass without validation. Issue mpp-shader-validation-macos27.
+- 699e96c0's "WIP" subject stays: the merge was finished in e1dcdb8f and 483c0659.
+
+ABAB against apple7-m1-kernels (8de2fc0b), Qwen4-35B-A3B UD-IQ4_XS, bench.py at 2k and
+9.35k tokens, two runs per arm of three rounds each:
+- decode step (ms): 2k 46.55 -> 45.44 (-2.4%, significant), 9.35k 48.03 -> 47.09
+  (-2.0%, ns); repeat prompts -1.9% and -1.9% (ns).
+- prefill tok/s: 2k 534 -> 538, 9.35k 526 -> 532 (+0.8%, +1.2%, ns).
+- decode tok/s: -6.4% to +1.1%, all ns, following draft acceptance (run noise 8-13%).
+No regression.
