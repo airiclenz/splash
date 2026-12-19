@@ -43,6 +43,7 @@
 #include <utility>
 
 #include <pthread.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 // The macOS 27 SDK names mach_vm_page_query's wired bit; the macOS 26 SDK
@@ -262,6 +263,19 @@ NSUInteger checkEvents(std::span<const EventStep> events, size_t dispatches, NSU
 // (host_step_wait).
 void release(id<MTLBuffer> releases, uint32_t value) noexcept {
     static_cast<std::atomic<uint32_t> *>(releases.contents)->store(value, std::memory_order_release);
+}
+
+// Reads macOS's VM memory pressure level, the same kernel counter the memory
+// governor and file cache sample. Anything other than NORMAL (warning,
+// critical, or an unreadable sysctl) counts as memory pressure.
+bool systemMemoryPressure() noexcept {
+    uint32_t level = 0;
+    size_t size = sizeof(level);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nullptr, 0) != 0 ||
+        size != sizeof(level)) {
+        return true;
+    }
+    return level != DISPATCH_MEMORYPRESSURE_NORMAL;
 }
 
 double awakeSeconds() noexcept {
@@ -577,6 +591,11 @@ struct BackendAsyncState {
     // The tails being committed or not yet ended (CommandTail), under the
     // same rule: the heartbeat rests for one as for a command.
     std::atomic<int> tailsInFlight{0};
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+    // BackendInstrumentation::setResidencyMemoryPressure: -1 samples macOS,
+    // 0 forces normal pressure, 1 forces memory pressure.
+    std::atomic<int> forcedResidencyPressure{-1};
+#endif
 
     void tailEnded() noexcept {
         if (!tracksSubmission) return;
@@ -2874,17 +2893,32 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
         // Ending residency dispatches a kernel built here, so no pipeline or
         // driver program is compiled when a keep-alive lapses.
-        // On Apple7/8 its heartbeat rests while a command runs (Residency).
+        // On Apple7/8 its heartbeat rests while a command runs near the GPU's
+        // working-set limit or under system memory pressure (Residency).
         std::function<Residency::Busy()> busy;
         if (impl_->capabilities.isApple7Or8()) {
             impl_->asyncState->tracksSubmission = true;
-            busy = [state = impl_->asyncState] {
+            const uint64_t workingSetBytes = impl_->capabilities.recommendedMaxWorkingSetBytes;
+            busy = [state = impl_->asyncState, accounting = impl_->accounting, workingSetBytes] {
                 // In flight first: a command seen done has its completion stored.
                 Residency::Busy now;
                 now.inFlight = state->submissionActive.load(std::memory_order_acquire) ||
                                state->tailsInFlight.load(std::memory_order_acquire) > 0;
                 now.completed = AwakeClock::time_point(
                     AwakeClock::duration(state->lastCompletion.load(std::memory_order_relaxed)));
+                // Cached atomics only: reading device.currentAllocatedSize can
+                // synchronize with an active GPU command (memoryStats).
+                now.allocatedBytes = std::max(
+                    accounting->allocatedBytes.load(std::memory_order_relaxed),
+                    state->deviceCurrentAllocatedBytes.load(std::memory_order_relaxed));
+                now.workingSetBytes = workingSetBytes;
+                now.memoryPressure = systemMemoryPressure();
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+                if (const int forced = state->forcedResidencyPressure.load(std::memory_order_relaxed);
+                    forced >= 0) {
+                    now.memoryPressure = forced != 0;
+                }
+#endif
                 return now;
             };
         }
@@ -3354,6 +3388,11 @@ std::optional<bool> BackendInstrumentation::hostStepSpinDecision(const MetalBack
     if (impl.hostStepSpin) return true;
     if (impl.nextSpinCheck == AwakeClock::time_point::max()) return false;
     return std::nullopt;
+}
+
+void BackendInstrumentation::setResidencyMemoryPressure(MetalBackend &backend, std::optional<bool> pressured) {
+    backend.impl_->asyncState->forcedResidencyPressure.store(
+        pressured ? (*pressured ? 1 : 0) : -1, std::memory_order_relaxed);
 }
 #endif
 
