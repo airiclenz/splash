@@ -161,7 +161,12 @@ class CallbackStreamerLoopGuardTests(unittest.TestCase):
     def streamer(limit=24, on_stop=None):
         chunks = []
         streamer = backend_api.CallbackStreamer(
-            LoopTokenizer(), chunks.append, (), on_stop, limit, True, THINK_END_ID
+            LoopTokenizer(),
+            chunks.append,
+            on_stop=on_stop,
+            reasoning_loop_limit=limit,
+            thinking=True,
+            think_end_id=THINK_END_ID,
         )
         return streamer, chunks
 

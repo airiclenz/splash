@@ -2255,7 +2255,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         call = self.stopped_before_its_engine_fails(job)
         self.native.fail()
         call.complete(error=runtime.EngineUnhealthy("native protocol reached EOF"))
-        self.wait_until(lambda: self.records[-1]["outcome"] != "started")
+        wait_until(lambda: self.records[-1]["outcome"] != "started")
         self.relaunch()
         self.assertEqual(len(self.native.calls), 1)
         self.assertTrue(job.events.empty())
@@ -2276,7 +2276,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         events = self.events_to_terminal(job)
         early = not call.done
         call.complete(result=success_result(call, tokens=(7, 8, 9)))
-        self.wait_until(lambda: self.records[-1]["outcome"] != "started")
+        wait_until(lambda: self.records[-1]["outcome"] != "started")
         self.assertTrue(early)
         self.assertEqual([kind for kind, _ in events].count("start"), 1)
         self.assertEqual((events[-1][0], events[-1][1].stop_sequence), ("done", "8"))
@@ -2303,7 +2303,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         )
         self.native.fail()
         call.complete(error=runtime.EngineUnhealthy("native protocol reached EOF"))
-        self.wait_until(lambda: released)
+        wait_until(lambda: released)
         self.relaunch()
         self.assertEqual((released, len(self.native.calls)), ([job], 1))
 
@@ -2321,7 +2321,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         )
         held_before_completion = list(released)
         call.complete(result=success_result(call, tokens=(7, 8, 9)))
-        self.wait_until(lambda: released)
+        wait_until(lambda: released)
         self.assertEqual((held_before_completion, released), ([], [job]))
 
 
@@ -3132,9 +3132,8 @@ class CallbackStreamerTests(unittest.TestCase):
             chunks.append,
             ("second",),
             lambda: stopped.append(True),
-            0,
-            True,
-            think_end,
+            thinking=True,
+            think_end_id=think_end,
         )
         streamer.put_tokens([because, think_end, first, second, tail])
         streamer.end()
@@ -3158,9 +3157,9 @@ class CallbackStreamerTests(unittest.TestCase):
                 [].append,
                 (),
                 lambda: stopped.append(True),
-                4,
-                True,
-                think_end,
+                reasoning_loop_limit=4,
+                thinking=True,
+                think_end_id=think_end,
             )
             if decode_stream is not None:
                 streamer.decode_stream = decode_stream

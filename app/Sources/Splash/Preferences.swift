@@ -752,7 +752,7 @@ extension LaunchOption {
             help: "Ends a reply whose thinking repeats one sentence this many times; 0 never does.",
             section: .api,
             kind: .choice(standard: "24", choices: [("0", "Off")],
-                          custom: Value(prompt: "32", message: "A whole number, 0 or more.", parse: whole))),
+                          custom: Value(prompt: "32", message: "A whole number, 0 or more.", parse: whole()))),
         LaunchOption(
             flag: "--sampling-default", title: "Sampling defaults",
             help: "The sampling of requests that set none; the Server page shows a field for each setting (`Sampling`).",

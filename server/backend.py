@@ -361,13 +361,13 @@ class CallbackStreamer:
         callback,
         stop_sequences=(),
         on_stop=None,
-        reasoning_loop_limit=0,
-        thinking=False,
-        think_end_id=None,
         tags=(),
         header_tag=None,
         begun_header=None,
         withheld_header=None,
+        reasoning_loop_limit=0,
+        thinking=False,
+        think_end_id=None,
         think_close=THINK_END,
     ):
         self.tokenizer = tokenizer
@@ -1887,13 +1887,13 @@ class NativeBackend:
             emit,
             job.stop_sequences,
             stop_matched,
-            self.reasoning_loop_limit if job.thinking else 0,
-            job.thinking,
-            chat_format.think_end_id if chat_format is not None else None,
             () if chat_format is None else chat_format.tags,
             None if chat_format is None else chat_format.header_tag,
             job.begun_header,
             chat_format.reasoning_header if job.reasoning_withheld else None,
+            self.reasoning_loop_limit if job.thinking else 0,
+            job.thinking,
+            None if chat_format is None else chat_format.think_end_id,
             THINK_END if chat_format is None else chat_format.think_close,
         )
         state = _JobState(job, streamer)
