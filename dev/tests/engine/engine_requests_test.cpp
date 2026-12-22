@@ -422,8 +422,8 @@ void testSharedPrefillHonorsPriorityAndLateArrival() {
 // Without checkpoints a 4272-token prompt has no intermediate state, and a
 // shared boundary can still be captured if its whole draft window lies
 // ahead. With them its tail checkpoint sits at 4000: a boundary past it
-// captures its window from there, and a refused one leaves the sibling the
-// tail.
+// captures its window from there. A refused one leaves the sibling nothing:
+// a junction retires the tail for its buffers before it is captured.
 void testLateSharedPrefixBeforeFirstCheckpoint() {
   struct Case final {
     uint32_t shared;
@@ -433,7 +433,7 @@ void testLateSharedPrefixBeforeFirstCheckpoint() {
   for (const auto [shared, denied, checkpointTokens, reused] :
        {Case{4064, false, 0, 0}, Case{4096, false, 0, 4096}, Case{4224, false, 0, 4224}, Case{4224, true, 0, 0},
         Case{4064, false, kPrefillCheckpointTokens, 4064}, Case{4096, false, kPrefillCheckpointTokens, 4096},
-        Case{4224, false, kPrefillCheckpointTokens, 4224}, Case{4224, true, kPrefillCheckpointTokens, 4000}}) {
+        Case{4224, false, kPrefillCheckpointTokens, 4224}, Case{4224, true, kPrefillCheckpointTokens, 0}}) {
     test::EngineHarness h({.pages = 4096,
                            .engine = {.prefillCheckpointTokens = checkpointTokens},
                            .window = CacheWindowPolicy{64, 10}});
