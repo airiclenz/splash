@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from array import array
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -35,6 +36,7 @@ from dev.tests.server_fixtures import (
     starts_read_late,
     thread_start_refused,
     unprepared_hold,
+    wait_until,
 )
 from server import backend as backend_api
 from server import protocol as wire
@@ -82,14 +84,6 @@ class RecoveringRuntime(FakeRuntime):
 
 
 class ServerRecoveryTests(HarnessTestCase):
-    @staticmethod
-    def wait_until(predicate, timeout=1):
-        deadline = time.monotonic() + timeout
-        while not predicate():
-            if time.monotonic() >= deadline:
-                raise AssertionError("test condition did not become true")
-            time.sleep(0.005)
-
     def backend(self, runtime, request_logger=lambda _record: None):
         backend = backend_api.NativeBackend(runtime, FakeTokenizer(), request_logger)
         self.addCleanup(backend.close)
@@ -97,7 +91,7 @@ class ServerRecoveryTests(HarnessTestCase):
 
     def relaunched(self, runtime, backend):
         runtime.outcomes.put(None)
-        self.wait_until(lambda: backend.recovery is None and runtime.ready)
+        wait_until(lambda: backend.recovery is None and runtime.ready)
 
     @staticmethod
     def body():
@@ -172,9 +166,9 @@ class ServerRecoveryTests(HarnessTestCase):
                     b"Metal command completion timed out",
                 )
             )
-            self.wait_until(lambda: not runtime.ready)
+            wait_until(lambda: not runtime.ready)
             self.assertEqual(harness.request("GET", "/ready")[0], 503)
-            self.wait_until(lambda: harness.request("GET", "/health")[0] == 503)
+            wait_until(lambda: harness.request("GET", "/health")[0] == 503)
             status, _, payload = harness.request("GET", "/health")
             self.assertEqual(
                 (status, json.loads(payload)), (503, {"status": "engine_exit_overdue"})
@@ -192,9 +186,7 @@ class ServerRecoveryTests(HarnessTestCase):
             )
             self.assertTrue(entered.wait(timeout=1))
             old.release()
-            self.wait_until(
-                lambda: runtime.ready and backend.recovery is None, timeout=3
-            )
+            wait_until(lambda: runtime.ready and backend.recovery is None)
             # This terminal arrives after the replacement already serves.
             self.assertFalse(late.done())
             release.set()
@@ -235,15 +227,14 @@ class ServerRecoveryTests(HarnessTestCase):
             self.assertTrue(hung.wait(timeout=1))
             # The relaunch whose spawn outlived its start failed once. The
             # next waits for that engine as for one that has not exited.
-            self.wait_until(
+            wait_until(
                 lambda: any(
                     "has not exited" in c.args[0] for c in console.call_args_list
-                ),
-                timeout=3,
+                )
             )
             self.assertEqual(harness.request("GET", "/health")[0], 503)
             release.set()
-            self.wait_until(lambda: runtime.ready, timeout=5)
+            wait_until(lambda: runtime.ready)
             self.assertEqual(harness.request("GET", "/health")[0], 200)
             self.assertEqual(policy.call_count, 2)
             self.assertEqual(len(factory.processes), 3)
@@ -290,7 +281,7 @@ class ServerRecoveryTests(HarnessTestCase):
                 harness.request("GET", "/ready")
                 if not client.done():
                     harness.backend.close()
-        self.wait_until(lambda: runtime.ready)
+        wait_until(lambda: runtime.ready)
         self.assertEqual(harness.request("GET", "/ready")[0], 200)
         self.assertEqual(len(factory.processes), 2)
         self.assertFalse(factory.processes[1].stdin.messages(wire.RequestFrame))
@@ -511,7 +502,10 @@ class ServerRecoveryTests(HarnessTestCase):
             self.assertTrue(refreshing.wait(1))
             runtime.fail(backend, served=120.0)
             release.set()
-            self.wait_until(lambda: runtime.startup_calls == 1, 0.5)
+            # At once: well inside the relaunch backoff's first 5 s.
+            wait_until(
+                lambda: runtime.startup_calls == 1, "a relaunch at once", timeout=0.5
+            )
 
     def test_relaunch_refused_for_host_memory_keeps_relaunching(self):
         """A relaunch the host refuses memory backs off and relaunches again:
@@ -533,7 +527,7 @@ class ServerRecoveryTests(HarnessTestCase):
             mock.patch.object(backend_api, "print_status") as console,
         ):
             runtime.fail(backend, served=1.0)
-            self.wait_until(lambda: runtime.startup_calls == 4)
+            wait_until(lambda: runtime.startup_calls == 4)
             self.relaunched(runtime, backend)
         self.assertIsNone(backend.stop_reason)
         self.assertEqual(
@@ -559,7 +553,7 @@ class ServerRecoveryTests(HarnessTestCase):
         backend.on_stopped = stopped = mock.Mock()
         with mock.patch.object(backend_api, "print_status") as console:
             runtime.fail(backend, served=1.0)
-            self.wait_until(lambda: stopped.called)
+            wait_until(lambda: stopped.called)
         stopped.assert_called_once_with(backend.stop_reason)
         self.assertEqual(runtime.startup_calls, 1)
         refusal = backend.refusal()
@@ -671,7 +665,7 @@ class ServerRecoveryTests(HarnessTestCase):
             runtime.fail(backend)
             self.assertEqual(told, [True])
             runtime.outcomes.put(engine_runtime.EngineStartFailed(host))
-            self.wait_until(lambda: runtime.startup_calls == 2)
+            wait_until(lambda: runtime.startup_calls == 2)
             self.assertEqual(told, [True])
             self.relaunched(runtime, backend)
             self.assertEqual(told, [True, False])
@@ -707,7 +701,7 @@ class ServerRecoveryTests(HarnessTestCase):
         ):
             runtime.fail(backend)
             runtime.outcomes.put(None)
-            self.wait_until(lambda: runtime.startup_calls == 2)
+            wait_until(lambda: runtime.startup_calls == 2)
             self.assertEqual(told, [True])
             self.relaunched(runtime, backend)
         self.assertEqual(told, [True, False])
@@ -727,7 +721,7 @@ class ServerRecoveryTests(HarnessTestCase):
             runtime.outcomes.put(
                 engine_runtime.EngineLaunchFailed("native engine executable is missing")
             )
-            self.wait_until(lambda: stopped.called)
+            wait_until(lambda: stopped.called)
         backend.close()
         self.assertEqual(told, [True])
 
@@ -752,13 +746,12 @@ class ServerRecoveryTests(HarnessTestCase):
             mock.patch.object(backend_api, "print_status"),
         ):
             factory.processes[0].kill()
-            self.wait_until(
+            wait_until(
                 lambda: (
                     len(factory.processes) == 2
                     and runtime.ready
                     and backend.recovery is None
-                ),
-                2,
+                )
             )
         self.assertIsNone(backend.stop_reason)
         self.assertIsNone(backend.refusal())
@@ -803,13 +796,12 @@ class ServerRecoveryTests(HarnessTestCase):
                         backend = self.backend(runtime)
                         factory.initial_output = native_peer.serialize_event(relaunched)
                         factory.processes[0].kill()
-                        self.wait_until(
+                        wait_until(
                             lambda: (
                                 len(factory.processes) == 2
                                 and runtime.ready
                                 and backend.recovery is None
-                            ),
-                            2,
+                            )
                         )
                     self.assertEqual(commands, [first, relaunch])
                     # A crash trace of the relaunch replays its own command.
@@ -860,7 +852,7 @@ class ServerRecoveryTests(HarnessTestCase):
             mock.patch.object(backend_api, "print_status"),
         ):
             factory.processes[0].kill()
-            self.wait_until(lambda: backend.stop_reason is not None, 2)
+            wait_until(lambda: backend.stop_reason is not None)
         self.assertEqual(len(factory.processes), 2)
         # The relaunch's start was sent nothing, and wrote no trace.
         self.assertIn("Crash trace: /traces/g1.json.", backend.stop_reason)
@@ -903,7 +895,7 @@ class ServerRecoveryTests(HarnessTestCase):
             mock.patch.object(backend_api, "print_status") as console,
         ):
             factory.processes[0].kill()
-            self.wait_until(lambda: console.call_count >= 2, 2)
+            wait_until(lambda: console.call_count >= 2)
         # The first engine was killed; the relaunched one ended its output.
         self.assertEqual(
             [call.args[0] for call in console.call_args_list],
@@ -940,9 +932,9 @@ class ServerRecoveryTests(HarnessTestCase):
 
     def outcome_of(self, backend, runtime, prompt):
         """What a request for `prompt` gets once the engine serves."""
-        self.wait_until(lambda: runtime.ready and backend.recovery is None, 2)
+        wait_until(lambda: runtime.ready and backend.recovery is None)
         job = make_job()
-        job.prompt_tokens = list(prompt)
+        job.prompt_tokens = array("I", prompt)
         backend.submit(job)
         kind, value = job.events.get(timeout=2)
         while kind not in ("done", "error"):
@@ -984,7 +976,7 @@ class ServerRecoveryTests(HarnessTestCase):
         client's next run fails the engine again, and its re-run is refused,
         as every run of it after is, without reaching the engine; another
         request is served."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         crash = self.crash(b"engine_execution_failed")
         factory, runtime, backend = self.quarantine_server(
             lambda process, frame: (
@@ -994,7 +986,7 @@ class ServerRecoveryTests(HarnessTestCase):
         kind, error = self.outcome_of(backend, runtime, poison)
         self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
         # Its run and its re-run each failed an engine.
-        self.wait_until(lambda: len(factory.processes) == 3, 2)
+        wait_until(lambda: len(factory.processes) == 3)
         self.assertEqual(self.outcome_of(backend, runtime, (4, 5))[0], "done")
         kind, error = self.outcome_of(backend, runtime, poison)
         self.assertEqual(
@@ -1016,7 +1008,7 @@ class ServerRecoveryTests(HarnessTestCase):
         """A request whose every run fails the engine, however often its client
         retries it, is refused at its second failure, long before the failures
         in a row would stop the relaunches."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         crash = self.crash(b"engine_execution_failed")
         factory, runtime, backend = self.quarantine_server(
             lambda process, frame: (
@@ -1044,7 +1036,7 @@ class ServerRecoveryTests(HarnessTestCase):
         and Retry lines name it: the app ends the run's row there, where an
         Error line naming no request left it to run again beside a row of
         the error's own."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         crash = self.crash(b"engine_execution_failed")
         records = []
         factory, runtime, backend = self.quarantine_server(
@@ -1056,7 +1048,7 @@ class ServerRecoveryTests(HarnessTestCase):
         # Its run and its re-run each fail an engine.
         kind, error = self.outcome_of(backend, runtime, poison)
         self.assertEqual((kind, error.code), ("error", "runtime_unavailable"))
-        self.wait_until(lambda: len(factory.processes) == 3, 2)
+        wait_until(lambda: len(factory.processes) == 3)
         # Its client's next run fails the engine too, and its re-run is
         # refused.
         del records[:]
@@ -1074,7 +1066,7 @@ class ServerRecoveryTests(HarnessTestCase):
         self.assertEqual(records[-1]["error_code"], "request_quarantined")
 
     def test_a_request_started_at_one_failure_is_served_after_the_relaunch(self):
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         crashes = [self.crash(b"engine_execution_failed")]
         factory, runtime, backend = self.quarantine_server(
             lambda process, frame: (
@@ -1093,7 +1085,7 @@ class ServerRecoveryTests(HarnessTestCase):
         finalizer, a thread of its own, has ended a failed run (CI, 12-11, the
         test above): that request is re-run on the relaunched engine all the
         same."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         crashes = [self.crash(b"engine_execution_failed")]
         factory, runtime, backend = self.quarantine_server(
             lambda process, frame: (
@@ -1126,7 +1118,7 @@ class ServerRecoveryTests(HarnessTestCase):
     def test_requests_started_at_two_kills_are_not_quarantined(self):
         """A kill (jetsam's, the user's, the server's own fence) says nothing
         about the requests in flight."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
 
         def start_then_die(process, frame):
             process.send(wire.StartEvent(frame.request_id, 0, 0))
@@ -1146,7 +1138,7 @@ class ServerRecoveryTests(HarnessTestCase):
         """An engine that dies by a fault signal ends its output before its
         exit status is there to read: its failure counts once it has
         exited."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
 
         def segfault(process, frame):
             process.send(wire.StartEvent(frame.request_id, 0, 0))
@@ -1173,7 +1165,7 @@ class ServerRecoveryTests(HarnessTestCase):
         engine started from the quarantine's suspects: a request whose run
         and re-run died, the re-run's death not counted, is refused once its
         client's next run dies too, its re-run refused."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         # Each dying engine's generation and when a write has found it gone.
         write_failed = {}
 
@@ -1214,7 +1206,7 @@ class ServerRecoveryTests(HarnessTestCase):
     def test_requests_started_at_two_kills_mid_frame_are_not_quarantined(self):
         """A kill that cuts a frame short breaks the protocol, and still says
         nothing about the requests in flight: the signal decides."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
 
         def killed_mid_frame(process, frame):
             process.send(wire.StartEvent(frame.request_id, 0, 0))
@@ -1248,7 +1240,7 @@ class ServerRecoveryTests(HarnessTestCase):
 
     def test_a_queued_request_is_never_quarantined(self):
         """A request the engine had not started was in no command."""
-        poison, queued = (1, 2, 3), (7, 8)
+        poison, queued = array("I", (1, 2, 3)), array("I", (7, 8))
         crash = self.crash(b"engine_execution_failed")
         factory, runtime, backend = self.quarantine_server(
             lambda process, frame: (
@@ -1257,16 +1249,16 @@ class ServerRecoveryTests(HarnessTestCase):
         )
         # Both are re-run once: the queued one is in flight, unstarted, at
         # both of the poison's failures.
-        self.wait_until(lambda: runtime.ready and backend.recovery is None, 2)
+        wait_until(lambda: runtime.ready and backend.recovery is None)
         waiting = make_job(201)
-        waiting.prompt_tokens = list(queued)
+        waiting.prompt_tokens = array("I", queued)
         backend.submit(waiting)
         factory.processes[-1].stdin.wait_for(wire.RequestFrame)
         self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "error")
         self.assertEqual(waiting.events.get(timeout=2)[0], "error")
         # Each of the two failures relaunched the engine.
-        self.wait_until(lambda: len(factory.processes) == 3, 2)
-        self.wait_until(lambda: runtime.ready and backend.recovery is None, 2)
+        wait_until(lambda: len(factory.processes) == 3)
+        wait_until(lambda: runtime.ready and backend.recovery is None)
         fingerprint = backend._generation_request(waiting).fingerprint
         self.assertFalse(backend.quarantine.refuses(fingerprint))
         self.assertEqual(
@@ -1280,7 +1272,7 @@ class ServerRecoveryTests(HarnessTestCase):
         quarantine: the first is served when its client sends it again, and
         the other is refused once a run its client sends again fails the
         engine."""
-        poison, innocent = (1, 2, 3), (7, 8, 9)
+        poison, innocent = array("I", (1, 2, 3)), array("I", (7, 8, 9))
         crash = self.crash(b"engine_execution_failed")
         # The innocent request's long prefill: started, without a token yet.
         prefilling = [True]
@@ -1294,9 +1286,9 @@ class ServerRecoveryTests(HarnessTestCase):
                 self.serve(process, frame)
 
         factory, runtime, backend = self.quarantine_server(outcome)
-        self.wait_until(lambda: runtime.ready and backend.recovery is None, 2)
+        wait_until(lambda: runtime.ready and backend.recovery is None)
         job = make_job(201)
-        job.prompt_tokens = list(innocent)
+        job.prompt_tokens = array("I", innocent)
         backend.submit(job)
         factory.processes[-1].stdin.wait_for(wire.RequestFrame)
         kind, error = self.outcome_of(backend, runtime, poison)
@@ -1320,7 +1312,7 @@ class ServerRecoveryTests(HarnessTestCase):
     def test_metal_out_of_memory_failures_do_not_count(self):
         """A command short of GPU memory says nothing about the requests it
         ran."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         crash = self.crash(b"metal_out_of_memory")
         factory, runtime, backend = self.quarantine_server(
             lambda process, frame: (
@@ -1330,7 +1322,7 @@ class ServerRecoveryTests(HarnessTestCase):
         # The run and its re-run fail the engine.
         self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "error")
         # Each of the two failures relaunched the engine.
-        self.wait_until(lambda: len(factory.processes) == 3, 2)
+        wait_until(lambda: len(factory.processes) == 3)
         self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "done")
 
     def test_generation_recovery_rejects_before_body_or_ingress_and_advertises_retry(
@@ -1372,7 +1364,7 @@ class ServerRecoveryTests(HarnessTestCase):
                     self.assertEqual(harness.server.requests.stats()["active"], 0)
                     self.assertEqual(runtime.pending_count, 0)
             prepare.assert_not_called()
-        self.wait_until(lambda: runtime.startup_calls == 1)
+        wait_until(lambda: runtime.startup_calls == 1)
         self.assertEqual(runtime.requests, [])
         for path, body in (
             ("/v1/messages/count_tokens", self.body()),
@@ -1393,7 +1385,7 @@ class ServerRecoveryTests(HarnessTestCase):
             # The relaunch succeeds; its status refresh is not answered.
             self.relaunched(runtime, backend)
             self.assertFalse(backend.status()["ready"])
-            self.wait_until(lambda: backend.recovery is None)
+            wait_until(lambda: backend.recovery is None)
         self.assertIsNotNone(backend.status_unanswered_since)
         self.assertEqual(backend.engine_error, "native protocol reached EOF")
         with mock.patch.object(backend_api, "print_status") as console:
@@ -1422,14 +1414,14 @@ class ServerRecoveryTests(HarnessTestCase):
                         self.assertEqual(status, 200)
                         self.assertEqual(json.loads(payload), {"input_tokens": 2})
                         self.assertEqual(len(runtime.requests), 1)
-                        self.wait_until(
+                        wait_until(
                             lambda: harness.server.token_counts.stats()["active"] == 0
                         )
                         self.assertEqual(harness.server.requests.stats()["active"], 1)
             finally:
                 plan.release.set()
             self.assertEqual(generation.result(1)[0], 200)
-        self.wait_until(lambda: harness.server.requests.stats()["active"] == 0)
+        wait_until(lambda: harness.server.requests.stats()["active"] == 0)
 
     def test_systemone_overload_is_529_and_invites_a_retry(self):
         plan = Plan([[4]], block=True)
@@ -1475,7 +1467,7 @@ class ServerRecoveryTests(HarnessTestCase):
             upload.putheader("Content-Type", "application/json")
             upload.putheader("Content-Length", "100")
             upload.endheaders()
-            self.wait_until(lambda: harness.server.token_counts.stats()["active"] == 1)
+            wait_until(lambda: harness.server.token_counts.stats()["active"] == 1)
             response = harness.request("POST", "/v1/messages/count_tokens", self.body())
             self.assertEqual(response[0], 503)
             self.assertEqual(
@@ -1491,7 +1483,7 @@ class ServerRecoveryTests(HarnessTestCase):
             )
         finally:
             upload.close()
-        self.wait_until(lambda: harness.server.token_counts.stats()["active"] == 0)
+        wait_until(lambda: harness.server.token_counts.stats()["active"] == 0)
         self.assertEqual(
             harness.request("POST", "/v1/messages/count_tokens", self.body())[0], 200
         )
@@ -1506,7 +1498,7 @@ class ServerRecoveryTests(HarnessTestCase):
         factory.initial_output = b""
         with mock.patch.object(backend_api, "print_status"):
             factory.processes[0].kill()
-            self.wait_until(lambda: len(factory.processes) == 2)
+            wait_until(lambda: len(factory.processes) == 2)
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 waiters = [pool.submit(runtime.wait_ready, 1) for _ in range(4)]
                 for _ in range(10):
@@ -1515,7 +1507,7 @@ class ServerRecoveryTests(HarnessTestCase):
                 factory.processes[1].send(READY)
                 for waiter in waiters:
                     self.assertTrue(waiter.result(1))
-            self.wait_until(lambda: backend.recovery is None)
+            wait_until(lambda: backend.recovery is None)
         self.assertTrue(backend.status()["ready"])
         self.assertEqual(runtime.pending_count, 0)
         self.assertEqual(factory.processes[1].stdin.messages(wire.RequestFrame), [])
@@ -1527,7 +1519,7 @@ class ServerRecoveryTests(HarnessTestCase):
         )
         backend = self.backend(runtime)
         factory.processes[0].kill()
-        self.wait_until(lambda: len(factory.processes) == 2 and runtime.ready, 2)
+        wait_until(lambda: len(factory.processes) == 2 and runtime.ready)
         self.assertEqual(runtime.restart_count, 1)
         self.assertIsNone(backend.refusal())
 
@@ -1549,8 +1541,8 @@ class ServerRecoveryTests(HarnessTestCase):
         with mock.patch.object(backend_api, "print_status") as console:
             # The probe's timeout owes a refresh, which goes unanswered too.
             self.assertFalse(backend.status()["ready"])
-            self.wait_until(lambda: len(factory.processes) == 2 and runtime.ready, 2)
-            self.wait_until(lambda: backend.recovery is None)
+            wait_until(lambda: len(factory.processes) == 2 and runtime.ready)
+            wait_until(lambda: backend.recovery is None)
         self.assertEqual(
             console.call_args_list[0].args[0],
             "Engine failed · native loop did not answer status within 0.05 s",
@@ -1572,7 +1564,7 @@ class ServerRecoveryTests(HarnessTestCase):
         backend = self.backend(runtime)
         with mock.patch.object(backend_api, "print_status") as console:
             factory.processes[0].kill()
-            self.wait_until(lambda: console.call_count >= 2)
+            wait_until(lambda: console.call_count >= 2)
             transport = backend.status()["transport"]
         failed, restart = (call.args[0] for call in console.call_args_list[:2])
         self.assertEqual(
@@ -1603,7 +1595,7 @@ class ServerRecoveryTests(HarnessTestCase):
         backend = self.backend(runtime)
         with mock.patch.object(backend_api, "print_status") as console:
             factory.processes[0].kill()
-            self.wait_until(lambda: console.call_count >= 3)
+            wait_until(lambda: console.call_count >= 3)
         lines = [call.args[0] for call in console.call_args_list]
         self.assertEqual(len(lines), 3)
         self.assertEqual(
@@ -1675,7 +1667,7 @@ class ServerRecoveryTests(HarnessTestCase):
                     process.send(wire.TokensEvent(frame.request_id, 0, (7,)))
                     fail(process)
                     kind, error = self.events_to_terminal(job)[-1]
-                    self.wait_until(lambda: console.called)
+                    wait_until(lambda: console.called)
                 self.assertEqual(kind, "error")
                 self.assertEqual(
                     (error.status, error.code, error.message, error.retry_after),
@@ -1710,10 +1702,10 @@ class ServerRecoveryTests(HarnessTestCase):
             failed_id = frame.request_id
             failed.send(wire.StartEvent(failed_id, 0, 0))
             failed.close_stdout()
-            self.wait_until(lambda: len(factory.processes) == 2, 2)
+            wait_until(lambda: len(factory.processes) == 2)
             relaunched = factory.processes[1]
             (frame,) = relaunched.stdin.wait_for(wire.RequestFrame, timeout=2)
-            self.assertEqual(frame.prompt_tokens, (11, 12, 13, 14))
+            self.assertSequenceEqual(frame.prompt_tokens, (11, 12, 13, 14))
             relaunched.send(wire.StartEvent(frame.request_id, 0, 0))
             relaunched.send(wire.TokensEvent(frame.request_id, 0, (4,)))
             relaunched.send(
@@ -1750,7 +1742,7 @@ class ServerRecoveryTests(HarnessTestCase):
         ):
             runtime.fail(harness.backend)
             # The second relaunch waits for its outcome.
-            self.wait_until(lambda: runtime.startup_calls == 2)
+            wait_until(lambda: runtime.startup_calls == 2)
             console.assert_called_with(
                 "Engine restart failed · GPU is gone", error=True
             )
@@ -1854,7 +1846,7 @@ class ServerRecoveryTests(HarnessTestCase):
                     self.assertEqual(runtime.capabilities, READY)
                     with mock.patch.object(runtime._crash_trace, "dump"):
                         factory.processes[0].kill()
-                        self.wait_until(lambda: not runtime.ready)
+                        wait_until(lambda: not runtime.ready)
                         factory.initial_output = native_peer.serialize_event(restarted)
                         self.assertTrue(runtime.wait_ready(1))
                     self.assertEqual(runtime.capabilities, restarted)
