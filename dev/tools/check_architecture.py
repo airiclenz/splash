@@ -233,12 +233,13 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # them; why each raise was made is in the git log of this line.
 # The Apple7/8 port adds 296 over upstream's 37,316 (counted on the 1.9.0
 # base: 37,246 -> 37,542, first 278 at 1.8.2, 18 more in the port to 1.9.0).
-# The fork raises the port's 37_614 by 800 for its engine timing, eviction
+# The fork raises the port's 37_614 by 813 for its engine timing, eviction
 # and denial causes, status keys, tail checkpoint and --no-speculation
 # (1.7 to 1.7.3 merges; 1.7.3's 7 keep a head's state and a tail's kept
 # checkpoint apart in the write-behind and count released tails as growth;
-# 1.7.5 took the fork's replay count, re-run and quarantine fixes).
-ENGINE_LINE_BUDGET = 38_414
+# 1.7.5 took the fork's replay count, re-run and quarantine fixes; the 1.9.1
+# merge adds 13 for the fork's code on 1.9's scheduler and cache).
+ENGINE_LINE_BUDGET = 38_427
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
