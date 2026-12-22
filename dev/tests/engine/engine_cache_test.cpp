@@ -10,7 +10,6 @@
 #include "model/SlotFile.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <array>
 #include <chrono>
 #include <cmath>

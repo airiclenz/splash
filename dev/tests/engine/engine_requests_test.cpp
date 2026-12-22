@@ -419,13 +419,24 @@ void testSharedPrefillHonorsPriorityAndLateArrival() {
 }
 
 // The first 2048 rows are already in flight when the sibling arrives.
-// A 4272-token prompt has no intermediate checkpoint. A shared boundary
-// can still be captured if its whole draft window lies ahead.
+// Without checkpoints a 4272-token prompt has no intermediate state, and a
+// shared boundary can still be captured if its whole draft window lies
+// ahead. With them its tail checkpoint sits at 4000: a boundary past it
+// captures its window from there, and a refused one leaves the sibling the
+// tail.
 void testLateSharedPrefixBeforeFirstCheckpoint() {
-  const std::array<std::pair<uint32_t, bool>, 4> cases{
-      {{4064, false}, {4096, false}, {4224, false}, {4224, true}}};
-  for (const auto &[shared, denied] : cases) {
-    test::EngineHarness h({.pages = 4096, .window = CacheWindowPolicy{64, 10}});
+  struct Case final {
+    uint32_t shared;
+    bool denied;
+    uint32_t checkpointTokens, reused;
+  };
+  for (const auto [shared, denied, checkpointTokens, reused] :
+       {Case{4064, false, 0, 0}, Case{4096, false, 0, 4096}, Case{4224, false, 0, 4224}, Case{4224, true, 0, 0},
+        Case{4064, false, kPrefillCheckpointTokens, 4064}, Case{4096, false, kPrefillCheckpointTokens, 4096},
+        Case{4224, false, kPrefillCheckpointTokens, 4224}, Case{4224, true, kPrefillCheckpointTokens, 4000}}) {
+    test::EngineHarness h({.pages = 4096,
+                           .engine = {.prefillCheckpointTokens = checkpointTokens},
+                           .window = CacheWindowPolicy{64, 10}});
     if (denied)
       h.model.denyReservationAt = shared;
     std::vector<uint32_t> prompt(4272, 7);
@@ -435,7 +446,6 @@ void testLateSharedPrefixBeforeFirstCheckpoint() {
     std::fill(prompt.begin() + shared, prompt.end(), 8);
     h.engine.submit(request(2, prompt));
     h.runUntilIdle();
-    const uint32_t reused = shared >= 4096 && !denied ? shared : 0;
     require(h.events.completedCount == 2 && h.events.failedCount == 0 &&
                 h.model.restored == reused && h.model.prefillRows == 2 * prompt.size() - reused,
             "a late sibling recomputed an available prefix or restored an incomplete draft window");
