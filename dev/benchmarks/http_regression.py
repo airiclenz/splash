@@ -461,7 +461,7 @@ def summarize(
     for (context, scenario), rounds in sorted(groups.items()):
         if sorted(rounds) != list(range(len(ROUNDS))):
             raise ValueError(f"a round has no samples: {context} {scenario}")
-        comparison = abba.compare_samples(rounds[index] for index in range(len(ROUNDS)))
+        comparison = abba.compare(rounds[index] for index in range(len(ROUNDS)))
         results.append(
             {
                 "context": context,
@@ -523,13 +523,11 @@ def summarize_bursts(records: list[dict]) -> list[dict]:
                 for index in range(len(ROUNDS))
             ]
 
-        decode = abba.compare_samples(
-            per_round(lambda row: [row["decode_ms_per_token"]])
-        )
+        decode = abba.compare(per_round(lambda row: [row["decode_ms_per_token"]]))
         follow_ups = per_round(
             lambda row: [turn["ttft_ms"] for turn in row["follow_ups"]]
         )
-        ttft = abba.compare_samples(follow_ups) if all(follow_ups) else None
+        ttft = abba.compare(follow_ups) if all(follow_ups) else None
         baseline, candidate = versions["baseline"], versions["candidate"]
         keep = (
             baseline["failures_per_burst"] > 0
@@ -613,7 +611,7 @@ def parse_args(argv=None):
         for path in (binary, binary.parent / "splash.metallib"):
             if not path.is_file():
                 parser.error(f"missing retained executable/library: {path}")
-        if not weights.loads_in_memory(binary.resolve().parent):
+        if not (binary.resolve().parent / weights.WEIGHT_DIGESTS).is_file():
             parser.error(f"{binary.parent} has no {weights.WEIGHT_DIGESTS}")
     if (
         smoke.model_artifacts.installation_kind(args.model_root)

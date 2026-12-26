@@ -5,9 +5,9 @@
 > Branch `apple7-m1-kernels` also carries fork-only server options and endpoints, described below.
 > This is a community port, not an official Inco release.
 >
-> - **M1/M2:** this branch ports [Splash 1.8.1](docs/release-notes/1.8.1.md) to Apple7/8 GPUs.
+> - **M1/M2:** this branch ports [Splash 1.9.2](docs/release-notes/1.9.2.md) to Apple7/8 GPUs.
 >   Packaged builds are listed on [the fork’s releases page](https://github.com/paperniuk/splash/releases).
-> - **On M1/M2 this build runs** the models upstream 1.8.1 loads (GGUF, including Prism ML's Ternary
+> - **On M1/M2 this build runs** the models upstream 1.9.2 loads (GGUF, including Prism ML's Ternary
 >   Bonsai `PQ2_0` and Qwen3.8-Flash-Next, and MLX checkpoints) on its own kernels, the vision
 >   encoder included. Models you already downloaded run from their folder with `--model-dir`.
 > - **Neural Engine prefill** runs on M1/M2 too: the 27B processes long prompts about 1.5x faster
@@ -192,8 +192,9 @@ up to 1,048,576 tokens when memory permits. To override a setting, pass it to
 | `--max-cache-disk 16G` | Cap the SSD cache (default: auto, up to 32 GiB; `0` turns it off). |
 | `--persistent-cache` | Keep the SSD cache across restarts. Off by default. |
 
-Qwen4-35B-A3B, Inkling-2-Mini and Muse Glimmer default to BF16 activations.
-Other models use `auto`. Eligible models use the Neural Engine for prefill
+On M5 and later Macs, Splash reads prompts with
+[INT8 activations](docs/server.md#activation-precision) where the weights allow
+it, except on Inkling-2-Mini. Eligible models use the Neural Engine for prefill
 when faster.
 
 The server listens on localhost without authentication by default. For LAN
@@ -265,7 +266,7 @@ is ported to 1.7's decode.
 
 ## More
 
-- [What’s new in Splash 1.9.1](docs/release-notes/1.9.1.md)
+- [What’s new in Splash 1.9.2](docs/release-notes/1.9.2.md)
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
 - [Issues and feedback](https://github.com/incoai/splash/issues)
 - [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from

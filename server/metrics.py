@@ -15,7 +15,7 @@ def is_finite_number(value):
         return False
     try:
         return math.isfinite(value)
-    except (OverflowError, TypeError):
+    except OverflowError:
         return False
 
 
@@ -354,24 +354,18 @@ def _is_speculation_disabled(status):
     return isinstance(metrics, dict) and metrics.get("speculative_decoding") is False
 
 
-def _status_value(status, path):
-    current = status
-    for key in path:
-        if not isinstance(current, dict) or key not in current:
-            return None
-        current = current[key]
-    if isinstance(current, bool):
-        return 1 if current else 0
-    if is_finite_number(current):
-        return current
-    return None
+def _number(value):
+    """A status value as Prometheus reads it; None for what it cannot."""
+    if isinstance(value, bool):
+        return int(value)
+    return value if is_finite_number(value) else None
 
 
-def _labelled_counter_lines(name, family, status):
+def _labelled_counter_lines(name, family, at):
     """HELP, TYPE and one sample per present label; nothing without any."""
     samples = []
     for label, path in family.paths.items():
-        metric_value = _status_value(status, path)
+        metric_value = _number(at(*path))
         if metric_value is not None:
             samples.append(f'{name}{{{family.label}="{label}"}} {metric_value}')
     if not samples:
@@ -403,12 +397,18 @@ def _build_info_lines(status):
 
 def prometheus_metrics(status):
     """Render low-cardinality metrics directly from the native status."""
+
+    def at(*path):
+        """What the status holds at `path`; None where it holds nothing."""
+        found = status
+        for key in path:
+            found = found.get(key) if isinstance(found, dict) else None
+        return found
+
     lines = ["# HELP splash_info Splash runtime metrics."]
 
     def family(name, samples):
-        """`samples` of the metric `name`, under its type: a counter where
-        the name ends in `_total`, as Prometheus names counters, else a
-        gauge."""
+        """`samples` of `name`: a counter where that ends in `_total`, else a gauge."""
         if samples:
             kind = "counter" if name.endswith("_total") else "gauge"
             lines.append(f"# TYPE {name} {kind}")
@@ -445,7 +445,7 @@ def prometheus_metrics(status):
             for state in ("nominal", "fair", "serious", "critical")
         ],
     )
-    gated = status.get("disk", {}).get("writes_gated")
+    gated = at("disk", "writes_gated")
     family(
         "splash_disk_writes_gated",
         [
@@ -453,7 +453,7 @@ def prometheus_metrics(status):
             for state in ("no", "budget", "closed")
         ],
     )
-    accounts = governor.get("accounts", ())
+    accounts = at("memory_governor", "accounts") or ()
     labels = [f'account="{label_value(account["name"])}"' for account in accounts]
     family(
         "splash_memory_account_bytes",
@@ -473,48 +473,31 @@ def prometheus_metrics(status):
                 for label, account in zip(labels, accounts)
             ],
         )
-    # Starts by why their reuse stopped, and copies the SSD quota gave up by
-    # kind: one labelled counter each.
+    # One labelled counter each: starts by why their reuse stopped, copies the
+    # SSD quota gave up by kind, calls not returned as calls by reason
+    # (output.REJECTED_CALL_REASONS), and the schema keywords best-effort
+    # answers were generated without.
     for name, path, label in (
         ("splash_cache_reuse_ends_total", ("cache", "reuse_ends"), "reason"),
         ("splash_disk_quota_given_up_total", ("disk", "quota_given_up"), "kind"),
+        ("splash_tool_calls_rejected_total", ("tool_calls", "rejected"), "reason"),
+        (
+            "splash_schema_keywords_not_enforced_total",
+            ("structured_output", "keywords_not_enforced"),
+            "keyword",
+        ),
     ):
-        counts = status
-        for key in path:
-            counts = counts.get(key, {}) if isinstance(counts, dict) else {}
         family(
             name,
             [
                 f'{name}{{{label}="{label_value(key)}"}} {count}'
-                for key, count in counts.items()
+                for key, count in (at(*path) or {}).items()
                 if is_finite_number(count)
             ],
         )
-    # The calls the model wrote that were not returned as calls, by reason
-    # (output.REJECTED_CALL_REASONS).
-    rejected = status.get("tool_calls", {}).get("rejected", {})
-    family(
-        "splash_tool_calls_rejected_total",
-        [
-            f'splash_tool_calls_rejected_total{{reason="{label_value(reason)}"}} {count}'
-            for reason, count in rejected.items()
-            if is_finite_number(count)
-        ],
-    )
-    # The schema keywords best-effort answers were generated without.
-    unenforced = status.get("structured_output", {}).get("keywords_not_enforced", {})
-    family(
-        "splash_schema_keywords_not_enforced_total",
-        [
-            "splash_schema_keywords_not_enforced_total"
-            f'{{keyword="{label_value(keyword)}"}} {count}'
-            for keyword, count in unenforced.items()
-            if is_finite_number(count)
-        ],
-    )
     # One counter per decode width the engine reports, b1 to its maximum
     # batch width.
-    widths = status.get("scheduler", {}).get("decode_batches_by_width", {})
+    widths = at("scheduler", "decode_batches_by_width") or {}
     for width, count in widths.items():
         if is_finite_number(count):
             name = f"splash_scheduler_decode_{width}_total"
@@ -523,14 +506,14 @@ def prometheus_metrics(status):
     for name, path in PROMETHEUS_SERIES.items():
         if is_speculation_disabled and name in _SPECULATION_METRICS:
             continue
-        metric_value = _status_value(status, path)
+        metric_value = _number(at(*path))
         if metric_value is not None:
             family(name, [f"{name} {metric_value}"])
     for name, counter in PROMETHEUS_FAMILIES.items():
-        lines.extend(_labelled_counter_lines(name, counter, status))
+        lines.extend(_labelled_counter_lines(name, counter, at))
     if governor.get("host_measurement_valid") is True:
         for name, path in HOST_MEMORY_METRICS.items():
-            metric_value = _status_value(status, path)
+            metric_value = _number(at(*path))
             if metric_value is not None:
                 family(name, [f"{name} {metric_value}"])
     lines.extend(prometheus_latency(status.get("latency", {})))
@@ -551,19 +534,15 @@ def usage_dict(result, job):
 
 
 def timings_dict(result):
-    """llama-server-compatible counts and request lifecycle timings.
-
-    Counts are final totals. Rates exclude cached prompt tokens and the first
-    emission respectively: those tokens precede the intervals being measured.
-    These are elapsed request intervals, not isolated GPU execution times.
-    """
+    """llama-server's fields: elapsed intervals of the request, not GPU time; the rates
+    leave out the cached prompt tokens and the first emission, which precede them."""
     latency = result.metrics["request_latency"]
     prompt_ms = latency.get("start_to_first_token_ms", 0.0)
     prompt_rate = result.prefill_tokens * 1000.0 / prompt_ms if prompt_ms else 0.0
     timings = {
-        "prompt_n": result.prompt_tokens,
+        "prompt_n": result.prefill_tokens,
         "prompt_ms": prompt_ms,
-        "prompt_per_second": prompt_rate if math.isfinite(prompt_rate) else 0.0,
+        "prompt_per_second": prompt_rate,
         "predicted_n": result.completion_tokens,
         "predicted_ms": latency.get("first_token_to_done_ms", 0.0),
         "predicted_per_second": latency.get("stream_tokens_per_second", 0.0),
@@ -578,9 +557,8 @@ def timings_dict(result):
 
 
 def metrics_dict(result):
-    # The first native emission can contain a whole speculative block. Its
-    # generation precedes TTFT, so none of those tokens belong in the interval
-    # from first emission to Done. Native command throughput lives in /status.
+    # The first emission can hold a whole speculative block, generated before the interval
+    # measured here.
     decode_tokens = max(0, result.completion_tokens - result.first_token_batch_tokens)
     latency = {}
     intervals = (
@@ -610,9 +588,9 @@ def metrics_dict(result):
         and decode_tokens > 0
         and latency.get("first_token_to_done_ms", 0) > 0
     ):
-        rate = decode_tokens * 1000.0 / latency["first_token_to_done_ms"]
-        if math.isfinite(rate):
-            latency["stream_tokens_per_second"] = rate
+        latency["stream_tokens_per_second"] = (
+            decode_tokens * 1000.0 / latency["first_token_to_done_ms"]
+        )
     cache_info = result.cache
     cache = {
         "status": cache_info.status,
@@ -668,8 +646,9 @@ class RequestRecords:
     """A bounded, thread-safe ring of finished-request records.
 
     Appending is O(1) and evicts the oldest record once the ring holds
-    `capacity`. Records must not be mutated after they are appended: readers
-    receive the same dicts, outside the lock.
+    `capacity`. Readers receive the same dicts, outside the lock: a record
+    may still have a value replaced (Job.complete_record), but
+    never gains or loses a key.
     """
 
     def __init__(self, capacity=REQUEST_RECORDS_CAPACITY):

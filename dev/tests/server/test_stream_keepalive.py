@@ -273,6 +273,7 @@ class StreamKeepaliveTests(HarnessTestCase):
             response_validator=None,
             deadline=100,
             events=SimpleNamespace(get=next_event),
+            count_reasoning=mock.Mock(),
         )
         with mock.patch.object(api.time, "monotonic", side_effect=lambda: clock[0]):
             calls = handler.collect(

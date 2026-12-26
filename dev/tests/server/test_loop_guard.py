@@ -254,7 +254,8 @@ class NativeBackendLoopGuardTests(unittest.TestCase):
         self.assertEqual(kind, "done")
         self.assertEqual(result.reason, "length")
         self.assertEqual(result.completion_tokens, 24)
-        self.assertEqual(job.reasoning_tokens, 24)
+        self.assertEqual(len(result.text_starts), 24)
+        self.assertTrue(result.reasoning_looped)
         warnings = [
             entry.args[0]
             for entry in print_status.call_args_list
