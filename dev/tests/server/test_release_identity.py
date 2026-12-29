@@ -38,6 +38,29 @@ class ReleaseIdentityTests(unittest.TestCase):
             ),
         )
 
+    def test_resolve_packaged_reports_the_short_commit_it_was_built_from(self):
+        head = "0123456789abcdef0123456789abcdef01234567"
+        cases = (
+            ({"commit": head, "clean": True}, "01234567"),
+            ({"commit": head, "clean": False}, "01234567-dirty"),
+            ({"commit": head}, "01234567-dirty"),
+            ({"commit": "", "clean": True}, "unknown"),
+            ({"commit": None, "clean": True}, "unknown"),
+        )
+        run = mock.Mock(side_effect=AssertionError("git in a release"))
+        for built, expected in cases:
+            with self.subTest(built=built):
+                (self.root / "release.json").write_text(
+                    json.dumps({"version": "1.2.3", **built})
+                )
+
+                identity = release_identity.resolve("b", root=self.root, run=run)
+
+                self.assertEqual(
+                    (identity.version, identity.commit, identity.server_header),
+                    ("1.2.3", expected, "Splash/1.2.3"),
+                )
+
     def test_resolve_source_checkout_reports_source_and_the_short_commit(self):
         identity = release_identity.resolve(
             "engine-build", root=self.root, run=git_run()

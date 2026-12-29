@@ -2455,6 +2455,17 @@ class VersionTests(unittest.TestCase):
 
             self.assertEqual(launcher._version(root, run), "Splash 1.4.0")
 
+    def test_packaged_version_prints_the_commit_it_was_built_from(self):
+        built = {"version": "1.4.0", "commit": "0123456789abcdef", "clean": True}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "release.json").write_text(json.dumps(built))
+            run = mock.Mock(side_effect=AssertionError("a release runs no git"))
+
+            self.assertEqual(
+                launcher._version(root, run), "Splash 1.4.0 (commit 01234567)"
+            )
+
     def test_source_version_prints_the_commit_and_stamped_build_id(self):
         def run(command, **kwargs):
             stdout = "ebbc670\n" if "rev-parse" in command else " M server/metrics.py\n"

@@ -699,7 +699,7 @@ def _parse_port(value):
 def _version(root=ROOT, run=subprocess.run):
     """Return the `--version` line: the build identity `GET /version` serves.
 
-    A release prints `Splash <version>`; a source checkout prints
+    A release prints `Splash <version> (commit <commit>)`; a source checkout prints
     `Splash source (commit <commit>, build <build_id>)`. A field that resolves
     to `unknown` is left out. `run` is the `subprocess.run` the resolver uses.
     """

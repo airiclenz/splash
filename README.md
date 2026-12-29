@@ -102,13 +102,14 @@ still reasons briefly when asked for none.
 second old is refreshed in the background for the next poll. It answers 503 only while a
 failed engine is overdue to exit. `/ready` answers 503 while requests would be refused.
 
-`build` is resolved once at startup: a release reports its version, a source checkout
+`build` is resolved once at startup: a release reports its version and the short commit
+it was packaged from (`-dirty` when that checkout was not clean), a source checkout
 reports `source` and its short commit (`-dirty` when tracked files are modified), and
 `build_id` is the native engine's build id. `GET /version` returns the same object,
 `/status` carries it under `build`, and every response has a `Server: Splash/<version>`
 header (`Splash/source-<commit>` in a source checkout). `/metrics` carries it as
 `splash_build_info{version="...",commit="...",build_id="..."} 1`, and `splash --version`
-prints it without a running server: `Splash <version>` for a release,
+prints it without a running server: `Splash <version> (commit <commit>)` for a release,
 `Splash source (commit <commit>, build <build_id>)` in a source checkout.
 
 ## Models
