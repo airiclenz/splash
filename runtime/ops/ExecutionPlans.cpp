@@ -79,7 +79,8 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     const MoeConfig c = moe ? selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first,
                                         moe->second, rows)
                             : MoeConfig{};
-    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, c.downColumnTiles, c.trellisWide};
+    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, c.downColumnTiles, c.partedDown,
+                      c.trellisWide};
   };
   std::set warmedPasses{expertPasses(SPLASH_PREFILL_TOKEN_BUDGET)};
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
@@ -183,7 +184,8 @@ GdnPrefillPlan ExecutionPlans::gdnPrefill(const GdnShape &shape) const {
   const bool accelerators = calibration().matmulLanes == MatmulLanes::Quads;
   // Counts products in turn: a core keeps two value heads resident at 28 products a block, or one halved at 16.
   const auto waves = [&](uint32_t headsPerCore) { return (shape.valueHeads - 1) / (headsPerCore * cores) + 1; };
-  return {std::max(2 * SPLASH_GDN_BLOCK_ROWS, cores), accelerators, accelerators && waves(1) * 16 < waves(2) * 28};
+  return {std::max(2 * SPLASH_GDN_BLOCK_ROWS, cores), accelerators, accelerators && waves(1) * 16 < waves(2) * 28,
+          calibration().simdgroupMma};
 }
 
 uint32_t ExecutionPlans::hyperNormGroupRows(uint32_t rows) const {

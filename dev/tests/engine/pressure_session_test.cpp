@@ -99,6 +99,7 @@ struct PressureSession final {
     turn.deadlineMilliseconds = harness.now() + kRequestDeadlineMilliseconds;
     harness.engine.submit(std::move(turn));
     harness.runUntil(
+        "a session request did not finish",
         [&] {
           if (!harness.engine.commandInFlight() && harness.now() >= nextPressurePass)
             nextPressurePass = harness.governor->controlPass(harness.now())
@@ -106,7 +107,7 @@ struct PressureSession final {
                                    : harness.now() + kPressurePassMilliseconds;
           return harness.engine.idle();
         },
-        "a session request did not finish", kMaximumStepsPerRequest);
+        kMaximumStepsPerRequest);
   }
 
   // The tokens a request with this id matched when it started.

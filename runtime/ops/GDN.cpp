@@ -97,10 +97,10 @@ void requireMixerWeights(const GdnShape &shape, const metal::MetalBuffer &convol
   requireBytes(timeBias, uint64_t{shape.valueHeads} * 2, "GDN time bias");
 }
 
-// The fp32 decay and bf16 beta gates of `rows` rows of value heads.
+// The fp32 decays and lengths and the bf16 betas of `rows` rows.
 void requireGates(const GdnShape &shape, uint64_t rows, const metal::MetalBuffer &decay,
                   const metal::MetalBuffer &beta) {
-  requireBytes(decay, rows * shape.valueHeads * sizeof(float), "GDN decay");
+  requireBytes(decay, rows * gdn_gate_values(shape.keyHeads, shape.valueHeads) * sizeof(float), "GDN decay");
   requireBytes(beta, rows * shape.valueHeads * 2, "GDN beta");
 }
 
@@ -165,7 +165,8 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
   const std::string prepare = std::string("prefill_gdn_prepare") + std::string(kernel.suffix);
   const std::string scan =
       stateKernel(std::string("prefill_gdn_scan") + std::string(kernel.scanSuffix), state);
-  const std::string blockSuffix = (plan.accelerators ? "" : "_alu") + std::string(kernel.scanSuffix);
+  const std::string blockSuffix =
+      (plan.accelerators ? "" : plan.ordered ? "_alu_ordered" : "_alu") + std::string(kernel.scanSuffix);
   const std::string prepareBlocks = "prefill_gdn_prepare_blocks" + blockSuffix;
   const std::string scanBlocks =
       stateKernel(std::string("prefill_gdn_scan_blocks") + (plan.halves ? "_halves" : "") + blockSuffix, state);
@@ -210,7 +211,8 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
       const metal::MetalBuffer queries =
           backend.view(keyRows, uint64_t{count} * keyWidth * 2, uint64_t{count} * keyWidth * 2);
       const metal::MetalBuffer values = rows(buffers.values, valueWidth(shape), valueWidth(shape), 2);
-      const metal::MetalBuffer decay = rows(buffers.decay, shape.valueHeads, shape.valueHeads, sizeof(float));
+      const uint32_t gates = gdn_gate_values(shape.keyHeads, shape.valueHeads);
+      const metal::MetalBuffer decay = rows(buffers.decay, gates, gates, sizeof(float));
       const metal::MetalBuffer beta = rows(buffers.beta, shape.valueHeads, shape.valueHeads, 2);
       graph.add(prepare,
                 {packed, buffers.convolutionWeights, convolution, convolutionOut, queries, keys, values,

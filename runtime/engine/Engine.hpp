@@ -363,7 +363,8 @@ private:
     // maxNewTokens, or fewer where the quota or memory bounds the output.
     uint32_t outputLimit = 0;
     bool boundCounted = false;
-    // The KV a Resident lane must get before it resumes; a Spill lane takes its replay's pages command by command.
+    // The KV a Resident lane must get before it resumes, but no more than a command's rows with a windowed target; a
+    // Spill lane takes its replay's pages command by command.
     uint64_t resumeKvTargetTokens = 0;
     ResourceWait resourceWait;
     ClaimHandle claim;
@@ -789,7 +790,7 @@ private:
   void chargePrefillClasses(std::span<const ModelStepResult> results,
                             uint64_t wallMicros, uint32_t countedRows,
                             size_t lastCountedIndex);
-  void chargePrefillPass(Request &request, uint64_t wallMicros) noexcept;
+  void chargePrefillPass(Request &request, uint64_t wallMicros, size_t index, size_t lanes) noexcept;
   void countCheckpointFailure(PublicationFailure cause) noexcept;
   void countQueuedAdmission(const Request &request, const CacheLookup &lookup) noexcept;
   // The caller signals progress, but not for memory its own pass took, or a retry would extend its own limit.
@@ -820,6 +821,9 @@ private:
   [[nodiscard]] bool belowRunnable(const Request &request) const;
   std::function<void()> completionNotifier_;
   std::optional<Pending> pending_;
+  // How much longer image units took than the prompts between them. Above zero, one command of prompts that await no
+  // image may run, which spends such a lead whole. Prompts owe nothing while no image is encoded in part.
+  double imagesAheadMilliseconds_ = 0.0;
   std::optional<Cache::IdleReply> idleReply_;
   // Since the last request ended, or Ready or the weights' last restore if later.
   double idleSinceMilliseconds_ = 0.0;

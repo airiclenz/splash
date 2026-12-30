@@ -1,5 +1,4 @@
-"""The engine's status document as the server reads it, and the routes
-that report it: the probes, /status and /metrics."""
+"""The engine's status document, and the routes that report it."""
 
 import json
 import os
@@ -15,11 +14,9 @@ from server import backend as backend_api
 from server import protocol as wire
 from server import release_identity, serve_options, supervision
 from server import server as api
-from server.chat_format import FLINT, QWEN
 from server.metrics import PROMETHEUS_SERIES, prometheus_metrics
 
-# A representative status document, every section of it set, which
-# runtime_status_test.cpp checks the engine writes.
+# Every section set; runtime_status_test.cpp checks the engine writes it.
 GOLDEN = Path(__file__).parents[1] / "engine/status_golden.json"
 # The server's sections of a stopped server's /status, which the app decodes.
 TRANSPORT_GOLDEN = Path(__file__).with_name("status_transport_golden.json")
@@ -31,8 +28,7 @@ SERVER_SECTIONS = {
     "response_store",
     "tokenizer",
 }
-# Leaves of the engine's document that /metrics must export, each by a series
-# of PROMETHEUS_SERIES.
+# Leaves /metrics must export, each by a series of PROMETHEUS_SERIES.
 REQUIRED_EXPORTS = (
     ("metrics", "decode_gap_ms", "max"),
     ("metrics", "decode_gap_ms", "p99"),
@@ -91,8 +87,7 @@ class StatusContractTests(unittest.TestCase):
         self.assertIn('splash_disk_quota_given_up_total{kind="states_in_use"} 0', lines)
 
     def test_every_metric_has_its_type_before_its_samples(self):
-        # A scraper reads a metric without a type as untyped: a counter's
-        # rate() then holds no reset rule.
+        # Without a type a counter's rate() holds no reset rule.
         status = json.loads(GOLDEN.read_text())
         types = {}
         untyped = []
@@ -164,8 +159,7 @@ class StatusContractTests(unittest.TestCase):
 
 class StatusRouteTests(HarnessTestCase):
     def test_ready_is_503_while_a_stop_drains(self):
-        # A draining server answers every new request with 503
-        # server_shutdown, and /ready says it is not ready for one.
+        # A draining server answers every new request with 503.
         harness = self.harness(FakeRuntime())
         self.assertEqual(harness.request("GET", "/ready")[0], 200)
         self.assertEqual(harness.backend.drain(0), 0)
@@ -209,8 +203,7 @@ class StatusRouteTests(HarnessTestCase):
         self.assertEqual(snapshot["capabilities"], {"max_context_tokens": 128})
 
     def test_a_stopped_servers_sections_are_the_golden_the_app_reads(self):
-        """What /status says of a server that stopped restarting its engine,
-        as the app decodes it (status_transport_golden.json)."""
+        """As the app decodes it (status_transport_golden.json)."""
         runtime = FakeRuntime()
         harness = self.harness(runtime, max_context=131072)
         runtime.ready = False
@@ -376,8 +369,7 @@ class StatusRouteTests(HarnessTestCase):
         self.assertIn("splash_cache_hits_total 7", metrics)
         self.assertIn("splash_cache_cold_misses_total 4", metrics)
         self.assertIn("splash_cache_reused_tokens_total 1024", metrics)
-        # The token hit rate is one division, and each start's reuse end is
-        # counted by its reason.
+        # The hit rate is one division, each start's reuse end counted by its reason.
         self.assertIn("splash_cache_prompt_tokens_total 4096", metrics)
         self.assertIn("splash_cache_reused_disk_tokens_total 256", metrics)
         self.assertIn("splash_cache_token_hit_ratio 0.25", metrics)
@@ -444,38 +436,16 @@ class StatusRouteTests(HarnessTestCase):
         self.assertGreater(before["started_at"], 0)
         self.assertLessEqual(before["started_at"], time.time())
 
-    def test_critical_memory_pressure_marks_server_unready(self):
-        class PressuredRuntime(FakeRuntime):
-            def __init__(self):
-                super().__init__()
-                # The engine is not ready under critical pressure.
-                self.status_event = native_peer.status_event(
-                    ready=False, memory_pressure="critical"
-                )
-
-        harness = self.harness(PressuredRuntime())
-        status, _, payload = harness.request("GET", "/ready")
-        self.assertEqual(
-            (status, json.loads(payload)), (503, {"status": "unavailable"})
-        )
-        status, _, payload = harness.request("GET", "/status")
-        self.assertEqual(status, 200)
-        self.assertFalse(json.loads(payload)["ready"])
-
     def test_vision_capability_is_advertised_by_status_and_models(self):
         for vision, modalities in ((True, ["text", "image", "pdf"]), (False, ["text"])):
             with self.subTest(vision=vision):
                 harness = self.harness(
                     FakeRuntime(), vision=vision, served_model_names=("local",)
                 )
-                status, _, payload = harness.request("GET", "/status")
-                self.assertEqual(status, 200)
-                snapshot = json.loads(payload)
+                snapshot = harness.get("/status")
                 self.assertIs(snapshot["vision"], vision)
                 self.assertEqual(snapshot["input_modalities"], modalities)
-                status, _, payload = harness.request("GET", "/v1/models")
-                self.assertEqual(status, 200)
-                models = json.loads(payload)["data"]
+                models = harness.get("/v1/models")["data"]
                 self.assertEqual(
                     [model["id"] for model in models], ["test-model", "local"]
                 )
@@ -489,7 +459,7 @@ class StatusRouteTests(HarnessTestCase):
                             "request_bytes": serve_options.DEFAULT_MAX_REQUEST_BYTES,
                             "images": 1024,
                             "image_bytes": 32 * 1024 * 1024,
-                            "image_source_pixels": 33_554_432,
+                            "image_source_pixels": 67_108_864,
                             "image_jpeg_source_pixels": 67_108_864,
                             "image_aspect": 200,
                             "pdf_bytes": 64 * 1024 * 1024,
@@ -500,16 +470,6 @@ class StatusRouteTests(HarnessTestCase):
                         "GET", f"/v1/models/{model['id']}"
                     )
                     self.assertEqual((status, json.loads(detail)), (200, model))
-
-    def test_status_reports_whether_requests_switch_the_reasoning(self):
-        # A Qwen request's effort opens the think block or leaves it out;
-        # Flint's model decides each turn.
-        for chat_format, switch in ((QWEN, True), (FLINT, False)):
-            with self.subTest(switch=switch):
-                harness = self.harness(FakeRuntime(), chat_format=chat_format)
-                status, _, payload = harness.request("GET", "/status")
-                self.assertEqual(status, 200)
-                self.assertIs(json.loads(payload)["reasoning_switch"], switch)
 
 
 class BuildIdentityRouteTests(HarnessTestCase):

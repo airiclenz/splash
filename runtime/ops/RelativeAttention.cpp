@@ -132,11 +132,11 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
   }
   const bool narrow = decode && sequences.front().chunk_tokens <= kNarrowLaneRows;
   const auto usesRegister = [&](bool int8Queries) {
-    return decode && calibration.registerRelative && layout.format == kv::Format::Int8 && !int8Queries;
+    return calibration.registerRelative && layout.format == kv::Format::Int8 && !int8Queries;
   };
   const auto kernel = [&](bool int8Queries) {
     if (usesRegister(int8Queries))
-      return std::string("relative_attention_q8_register") + (narrow ? "" : "_r16") + "_lanes" +
+      return std::string("relative_attention_q8_register") + (decode ? (narrow ? "_lanes" : "_r16_lanes") : "") +
              (variant.windowTokens ? "_w" + std::to_string(variant.windowTokens) : "");
     return "relative_attention_" + (int8Queries ? std::string("q8q") : kernelFormat(layout)) +
            (calibration.matmulLanes == MatmulLanes::Pairs ? "_pairs" : "") + (decode ? "_lanes" : "") +
@@ -173,17 +173,8 @@ void RelativeAttention::addStore(metal::CommandGraph &graph, const RelativeAtten
   const uint64_t kvBytes = uint64_t{rows.rows} * kKvHeads * kHeadDimension * 2;
   requireBytes(layerRows.keys, kvBytes, "attention keys");
   requireBytes(layerRows.values, kvBytes, "attention values");
-  kv::AttentionParams params{.sequences = static_cast<uint32_t>(sequences.size()),
-                             .first_sequence = 0,
-                             .rows = rows.rows,
-                             .trees = 0,
-                             .last_rows = 0,
-                             .kv = layer,
-                             .sequence = {},
-                             .tile_sequence = {}};
-  for (size_t s = 0; s < sequences.size(); ++s) params.sequence[s] = sequenceRows(sequences[s], command, s, 0);
   graph.add("relative_attention_" + kernelFormat(layout) + "_store", {layerRows.keys, layerRows.values, rows.layout},
-            params, {kKvHeads, kv::pagesOf(command.mostRows), sequences.size()},
+            everyRow(sequences, command, rows, layer), {kKvHeads, kv::pagesOf(command.mostRows), sequences.size()},
             {2 * kHeadDimension, 1, 1});
   graph.addresses(pageTables);
 }

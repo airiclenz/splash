@@ -40,7 +40,10 @@ public tap, including a real model request and preservation of user data. Run
 `make -o build/splash package` ships an engine built on another Mac as it is, as
 do `app`, `dmg` and `release-app` with that option: without it `make` compiles
 the engine again where this Mac lacks its SDK. Each stops where the engine was
-not built from this checkout's sources.
+not built from this checkout's sources, but looks at `build/splash` alone: compare
+the SHA-256 of `splash.metallib` and `host-step.metallib` in the archive and in
+the app with those of the Mac that built them. Kernels of another version, or a
+missing `host-step.metallib`, go unnoticed.
 
 Before publishing, verify that the models the README names and the draft
 repositories of `families.FAMILIES` are publicly accessible. Check the installed
@@ -104,7 +107,9 @@ start after an update takes a couple of minutes
 is Ctrl+C's SIGINT to the group. When a server ends unasked, as a start that
 fails or a server that stops restarting its engine does, the app shows the
 failure its serve record names. Switching models stops one server and starts
-the next. The app starts nothing by itself: its window opens on the Server,
+the next. The app starts nothing by itself, unless **Start when Splash opens**,
+off by default among the launch options, has it start the last model picked:
+its window opens on the Server,
 where models download, start and switch, beside the Chat; the menu bar's panel
 and the Chat's composer start and switch them too. The toolbar's switch
 opens the Chat, whose sidebar of conversations ⌘B hides, and the Server's
@@ -297,9 +302,12 @@ release, `https://github.com/incoai/splash/releases/latest/download/appcast.xml`
 and opens a disk image it downloads only once it has checked who signed it:
 the release key, an EdDSA key whose public half is `SPARKLE_PUBLIC_KEY` there,
 or, to replace a lost release key, the app's Developer ID. An app built while
-`SPARKLE_PUBLIC_KEY` is empty checks for nothing. This M1/M2 fork builds its app that way, under its own bundle ID `io.github.paperniuk.splash-m1` rather than `ai.inco.splash`, so it never checks for or installs updates; upgrade it by packaging and installing a new build. Sparkle asks on the second
-launch whether to check by itself, once a day, and installs an update by
-quitting the app, which stops what runs first, without asking.
+`SPARKLE_PUBLIC_KEY` is empty checks for nothing. This M1/M2 fork builds its app
+that way, under its own bundle ID `io.github.paperniuk.splash-m1` rather than
+`ai.inco.splash`, so it never checks for or installs updates; upgrade it by
+packaging and installing a new build. Sparkle asks on the second launch whether
+to check by itself, once a day, and installs an update by quitting the app,
+which stops what runs first, without asking.
 `package_app.py` puts `Sparkle.framework` in `Contents/Frameworks` without its
 XPC services, which only a sandboxed app needs, and signs its installer, its
 progress app and the framework before the app.

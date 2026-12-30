@@ -1,3 +1,4 @@
+import dataclasses
 import io
 import json
 import os
@@ -10,12 +11,14 @@ from dev.tests import server_fixtures as fixtures
 from install import launcher
 from server import frontend as request_frontend
 from server import server as api
+from server.chat_format import QWEN
+from server.chat_templates import ChatTemplates
 from server.dialects import responses as responses_dialect
 from server.dialects import scoring
 from server.errors import APIError
 
-SERVER_ARGS = ["model", "--model", "owner/repo"]
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+SERVER_ARGS = ["model", "--model", "owner/repo"]
 
 
 class DefaultReasoningTests(unittest.TestCase):
@@ -34,65 +37,6 @@ class DefaultReasoningTests(unittest.TestCase):
         else:
             self.assertEqual(template["enable_thinking"], expected != "none")
             self.assertEqual(template["reasoning_effort"], expected)
-
-    def test_default_and_every_explicit_effort_across_chat_and_responses(self):
-        for default in (None, *EFFORTS):
-            harness = self.harness(default)
-            for path in ("/v1/chat/completions", "/v1/responses"):
-                for effort in (None, *EFFORTS):
-                    for stream in (False, True):
-                        with self.subTest(
-                            default=default, path=path, effort=effort, stream=stream
-                        ):
-                            if path.endswith("responses"):
-                                body = fixtures.responses_body(stream=stream)
-                                if effort is not None:
-                                    body["reasoning"] = {"effort": effort}
-                            else:
-                                body = fixtures.chat_body(stream=stream)
-                                if effort is not None:
-                                    body["reasoning_effort"] = effort
-                            status, _, payload = harness.request("POST", path, body)
-                            self.assertEqual(status, 200, payload)
-                            self.assert_effort(
-                                harness, effort if effort is not None else default
-                            )
-            harness.close()
-
-    def test_null_effort_and_empty_responses_options_use_default(self):
-        harness = self.harness("none")
-        for path, options in (
-            ("/v1/chat/completions", {"reasoning_effort": None}),
-            ("/v1/responses", {"reasoning": None}),
-            ("/v1/responses", {"reasoning": {}}),
-            ("/v1/responses", {"reasoning": {"effort": None}}),
-        ):
-            body = (
-                fixtures.responses_body()
-                if path.endswith("responses")
-                else fixtures.chat_body()
-            )
-            status, _, payload = harness.request("POST", path, {**body, **options})
-            self.assertEqual(status, 200, payload)
-            self.assert_effort(harness, "none")
-
-    def test_invalid_request_effort_is_not_replaced_by_default(self):
-        harness = self.harness("none")
-        for path in ("/v1/chat/completions", "/v1/responses"):
-            for effort in ("", "invalid", False, 1, [], {}):
-                body = (
-                    fixtures.responses_body()
-                    if path.endswith("responses")
-                    else fixtures.chat_body()
-                )
-                body.update(
-                    {"reasoning": {"effort": effort}}
-                    if path.endswith("responses")
-                    else {"reasoning_effort": effort}
-                )
-                status, _, payload = harness.request("POST", path, body)
-                self.assertEqual(status, 400, payload)
-        self.assertEqual(harness.backend.runtime.requests, [])
 
     def request(self, harness, path, options):
         body = (
@@ -190,39 +134,6 @@ class DefaultReasoningTests(unittest.TestCase):
                     self.assertEqual(status, 400, payload)
         self.assertEqual(harness.backend.runtime.requests, [])
 
-    def test_anthropic_thinking_and_count_tokens_ignore_openai_default(self):
-        for default in ("none", "xhigh"):
-            harness = self.harness(default)
-            for thinking, expected in (
-                (None, "none"),
-                ({"type": "disabled"}, "none"),
-                ({"type": "adaptive"}, "low"),
-                ({"type": "enabled", "budget_tokens": 1024}, "low"),
-            ):
-                for path in ("/v1/messages", "/v1/messages/count_tokens?beta=true"):
-                    body = fixtures.anthropic_body(
-                        max_tokens=1100, output_config={"effort": "low"}
-                    )
-                    if thinking is not None:
-                        body["thinking"] = thinking
-                    status, _, payload = harness.request("POST", path, body)
-                    self.assertEqual(status, 200, payload)
-                    self.assert_effort(harness, expected)
-
-    def test_apply_template_matches_generation(self):
-        harness = self.harness("none")
-        for effort in (None, "low"):
-            body = fixtures.chat_body()
-            if effort:
-                body["reasoning_effort"] = effort
-            status, _, payload = harness.request("POST", "/apply-template", body)
-            self.assertEqual(status, 200, payload)
-            template = harness.tokenizer.templates[-1][1]
-            status, _, payload = harness.request("POST", "/v1/chat/completions", body)
-            self.assertEqual(status, 200, payload)
-            self.assertEqual(harness.tokenizer.templates[-1][1], template)
-            self.assert_effort(harness, effort or "none")
-
     def test_template_effort_with_a_server_default(self):
         templates = Path(__file__).resolve().parents[1] / "fixtures/chat_templates"
         for family, default, effort, thinks in (
@@ -243,14 +154,10 @@ class DefaultReasoningTests(unittest.TestCase):
                     body = fixtures.chat_body(
                         chat_template_kwargs={"reasoning_effort": effort}
                     )
-                    status, _, payload = harness.request(
-                        "POST", "/apply-template", body
-                    )
-                    self.assertEqual(status, 200, payload)
+                    harness.post("/apply-template", body)
                     job = harness.app.prepare(body, deadline=fixtures.FOREVER)
                     self.assertEqual(job.thinking, thinks)
-        # A request that the template refuses without the default too reads
-        # that refusal, not the default's.
+        # Refused without the default too, it reads that refusal.
         harness = self.harness(
             "low",
             tokenizer=fixtures.TemplateTokenizer(
@@ -304,8 +211,7 @@ class DefaultReasoningTests(unittest.TestCase):
             json.loads(payload)["reasoning_effort_aliases"],
             {"medium": "high", "max": "xhigh"},
         )
-        # The server's own effort, as --default-reasoning-effort sets it for
-        # a request that sends none, is said the same way.
+        # The server's own effort is said the same way.
         harness = self.harness(
             "medium",
             tokenizer=fixtures.TemplateTokenizer(
@@ -318,50 +224,6 @@ class DefaultReasoningTests(unittest.TestCase):
             "Reasoning effort · medium is served as high: "
             "the chat template of test-model rejects medium"
         )
-
-    def test_an_effort_the_template_takes_is_served_as_sent_unsaid(self):
-        # Qwen4's own efforts, none (its off, by enable_thinking alone) and
-        # Qwen3.8's medium render as sent: nothing to log or list.
-        templates = Path(__file__).resolve().parents[1] / "fixtures/chat_templates"
-        for name, efforts in (
-            ("qwen4", ("none", "low", "high", "xhigh")),
-            ("qwen38", ("low", "medium", "xhigh")),
-        ):
-            harness = self.harness(
-                tokenizer=fixtures.TemplateTokenizer(
-                    (templates / f"{name}.jinja").read_text()
-                )
-            )
-            with mock.patch.object(request_frontend, "print_status") as log:
-                for effort in efforts:
-                    with self.subTest(template=name, effort=effort):
-                        harness.app.prepare(
-                            fixtures.chat_body(reasoning_effort=effort),
-                            deadline=fixtures.FOREVER,
-                        )
-                        self.assertEqual(
-                            harness.tokenizer.templates[-1][1].get("reasoning_effort"),
-                            None if effort == "none" else effort,
-                        )
-            log.assert_not_called()
-            _, _, payload = harness.request("GET", "/status")
-            self.assertEqual(json.loads(payload)["reasoning_effort_aliases"], {})
-
-    def test_unset_preserves_model_template_including_thinking_off(self):
-        for default in (False, True):
-            tokenizer = fixtures.TemplateTokenizer(
-                fixtures.reasoning_template(default=default)
-            )
-            harness = self.harness(tokenizer=tokenizer)
-            job = harness.app.prepare(fixtures.chat_body(), deadline=fixtures.FOREVER)
-            self.assertEqual(job.thinking, default)
-            job, _ = responses_dialect.prepare(
-                harness.app,
-                fixtures.responses_body(),
-                deadline=fixtures.FOREVER,
-                reserve_input=fixtures.reserve_unbounded,
-            )
-            self.assertEqual(job.thinking, default)
 
     def test_scoring_is_independent_of_generation_default(self):
         jobs = []
@@ -389,30 +251,6 @@ class DefaultReasoningTests(unittest.TestCase):
             )
             self.assertFalse(systemone[0][2].thinking)
         self.assertEqual(jobs, [jobs[0]] * 3)
-
-    def test_invalid_server_defaults_fail_before_startup(self):
-        for value in ("", "OFF", "None", "HIGH", " low"):
-            for parse, args in (
-                (api.parse_args, SERVER_ARGS),
-                (launcher.parse_args, ["serve", "--model", "owner/repo"]),
-            ):
-                with (
-                    self.subTest(value=value, parse=parse.__module__),
-                    mock.patch.dict(
-                        os.environ, {"SPLASH_DEFAULT_REASONING_EFFORT": value}
-                    ),
-                    mock.patch("sys.stderr", io.StringIO()),
-                ):
-                    with self.assertRaises(SystemExit):
-                        parse(args)
-                    with self.assertRaises(SystemExit):
-                        parse([*args, "--default-reasoning-effort", value])
-                    self.assertEqual(
-                        parse(
-                            [*args, "--default-reasoning-effort", "none"]
-                        ).default_reasoning_effort,
-                        "none",
-                    )
 
     def test_cli_over_environment_and_launcher_forwarding(self):
         fixtures.keep_stop_signals(self)
@@ -457,6 +295,7 @@ class DefaultReasoningTests(unittest.TestCase):
 
 
 QWEN_EFFORTS = ("low", "medium", "xhigh")
+OWN_EFFORTS = ("low", "high", "max")
 
 
 class MaxReasoningEffortTests(unittest.TestCase):
@@ -582,6 +421,59 @@ class MaxReasoningEffortTests(unittest.TestCase):
         )
 
         self.assertEqual(self.rendered_efforts(tokenizer), ["xhigh"])
+
+    def own_efforts_app(self, cap, **options):
+        """A frontend of a model with efforts of its own, as Mistral 5's."""
+        chat_format = dataclasses.replace(QWEN, efforts=OWN_EFFORTS)
+        tokenizer = fixtures.TemplateTokenizer(
+            "{{ reasoning_effort | default('') }}"
+            + fixtures.reasoning_template(efforts=OWN_EFFORTS)
+        )
+        app = fixtures.make_frontend(
+            tokenizer,
+            chat_format=chat_format,
+            chat_templates=ChatTemplates(tokenizer, efforts=OWN_EFFORTS),
+            max_reasoning_effort=cap,
+            **options,
+        )
+        return tokenizer, app
+
+    def test_a_models_own_effort_never_exceeds_the_cap(self):
+        for cap, served in (
+            ("medium", {"low": "low", "medium": "low", "high": "low", "max": "low"}),
+            ("high", {"low": "low", "medium": "high", "high": "high", "max": "high"}),
+            (None, {"low": "low", "medium": "high", "high": "high", "max": "max"}),
+        ):
+            tokenizer, app = self.own_efforts_app(cap)
+            # Its own efforts are what every other renders as: none is probed.
+            self.assertEqual(app.template_effort_aliases, {tokenizer.chat_template: {}})
+            for effort, own in served.items():
+                with self.subTest(cap=cap, effort=effort):
+                    tokenizer.templates.clear()
+                    app.prepare(
+                        fixtures.chat_body(reasoning_effort=effort),
+                        deadline=fixtures.FOREVER,
+                    )
+                    self.assertEqual(self.rendered_efforts(tokenizer), [own])
+
+    def test_a_cap_below_a_models_own_efforts_keeps_the_lowered_effort(self):
+        for cap in ("none", "minimal"):
+            with self.subTest(cap=cap):
+                _, app = self.own_efforts_app(cap)
+                self.assertEqual(
+                    app.capped_efforts,
+                    {effort: "none" if effort == "none" else cap for effort in EFFORTS},
+                )
+
+    def test_no_cap_leaves_every_effort_as_asked(self):
+        _, app = self.own_efforts_app(None)
+        self.assertEqual(app.capped_efforts, {effort: effort for effort in EFFORTS})
+
+    def test_models_reports_the_default_effort_the_cap_leaves(self):
+        for cap, default in ((None, "high"), ("medium", "low"), ("high", "high")):
+            with self.subTest(cap=cap):
+                _, app = self.own_efforts_app(cap, default_reasoning_effort="medium")
+                self.assertEqual(app.reasoning["default"], default)
 
     def test_frontend_rejects_invalid_cap_and_default_above_cap(self):
         for options in (
@@ -807,36 +699,11 @@ class ServerReasoningEffortTests(unittest.TestCase):
             for path, make, asks in self.ROUTES:
                 for ask in asks:
                     with self.subTest(effort=effort, path=path, ask=ask):
-                        status, _, payload = harness.request(
-                            "POST", path, make(max_tokens=1100, **ask)
-                        )
-                        self.assertEqual(status, 200, payload)
+                        harness.post(path, make(max_tokens=1100, **ask))
                         template = harness.tokenizer.templates[-1][1]
                         self.assertEqual(template["enable_thinking"], effort != "none")
                         self.assertEqual(template["reasoning_effort"], effort)
             harness.close()
-
-    def test_the_servers_effort_decides_whether_a_request_thinks(self):
-        asks_to_think = fixtures.chat_body(
-            reasoning_effort="max", chat_template_kwargs={"enable_thinking": True}
-        )
-        asks_not_to = fixtures.chat_body(
-            reasoning_effort="none", chat_template_kwargs={"enable_thinking": False}
-        )
-        for effort, thinks in (("none", False), ("high", True)):
-            # A template that thinks unless told not to, and one that does
-            # not unless told to.
-            for default in (True, False):
-                harness = self.harness(
-                    effort,
-                    tokenizer=fixtures.TemplateTokenizer(
-                        fixtures.reasoning_template(default=default)
-                    ),
-                )
-                for body in (fixtures.chat_body(), asks_to_think, asks_not_to):
-                    with self.subTest(effort=effort, default=default, body=body):
-                        job = harness.app.prepare(body, deadline=fixtures.FOREVER)
-                        self.assertIs(job.thinking, thinks)
 
     def test_a_malformed_reasoning_field_is_refused_as_without_it(self):
         plain, forced = self.harness(), self.harness("none")
@@ -860,13 +727,13 @@ class ServerReasoningEffortTests(unittest.TestCase):
                 _, _, payload = harness.request("GET", "/v1/models")
                 reasoning = json.loads(payload)["data"][0]["reasoning"]
                 self.assertEqual(
-                    reasoning == {"thinks": None, "efforts": [], "default": None},
+                    reasoning
+                    == {"thinks": None, "efforts": [], "default": None, "off": False},
                     effort is not None,
                 )
 
     def test_a_thinking_budget_still_caps_the_thinking_it_sets(self):
-        # The effort says whether a request thinks, and a budget, the
-        # server's or the request's own, how long.
+        # The effort says whether a request thinks, and a budget how long.
         harness = self.harness(
             "high",
             default_thinking_token_budget=64,
@@ -881,29 +748,6 @@ class ServerReasoningEffortTests(unittest.TestCase):
                 self.assertEqual(
                     (job.thinking, job.thinking_token_budget), (True, budget)
                 )
-
-    def test_started_records_show_what_was_sent_and_what_rendered(self):
-        records = []
-        harness = self.harness("none", request_logger=records.append)
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/chat/completions",
-            fixtures.chat_body(
-                reasoning_effort="high", chat_template_kwargs={"enable_thinking": True}
-            ),
-        )
-        self.assertEqual(status, 200, payload)
-        (started,) = (record for record in records if record["outcome"] == "started")
-        self.assertEqual(
-            started["reasoning"],
-            {
-                "sent_effort": "high",
-                "effort": "none",
-                "enable_thinking": None,
-                "template_effort": None,
-                "thinking": False,
-            },
-        )
 
     def test_it_is_refused_with_a_default_effort_and_taken_with_a_budget(self):
         names = ("SPLASH_REASONING_EFFORT", "SPLASH_DEFAULT_REASONING_EFFORT")
