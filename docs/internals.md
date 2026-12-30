@@ -1396,10 +1396,25 @@ request so leaves one state more than without the tail and costs at most one mor
 state write. A lane that resumes from a secondary checkpoint makes it an ordinary
 one again.
 
-Where memory is refused, the replay point takes the tail's buffers last: the ledger
-frees older checkpoints first, with the lane's recovery point pinned meanwhile, so a
-command that fails still resumes there. This is one ledger pass a request, at its
-prompt's end.
+While the SSD takes both K/V and states, a tail refused memory and the replay point
+beside it first let the ledger make room, as an agent's next turn resumes from the
+tail. For them it frees only a checkpoint that a deeper state of its chain follows,
+or a state that the SSD already holds. It never frees an ordinary state or a chain's
+last one that only RAM holds, nor the checkpoint that a running lane recovers from.
+The checkpoint it frees is written only where the SSD has room, as this write
+displaces no other copy, and not within `--cache-history-spacing` of a copy before
+it; a secondary one goes without a write. When nothing is freed, the replay point
+takes the tail's buffers. In this mode a refused tail ends its command if the SSD
+can take it from the lane at once.
+
+Without an SSD, once either file has stopped taking writes, or while the write
+budget is spent, the ledger makes no room for a tail: one refused inside its command
+is dropped, and the replay point takes the tail's buffers, whatever idle states there
+are. That is asked before each claim, as one claim's write can spend the budget.
+After the budget reopens, it also waits until the staging buffer is back.
+
+This costs at most three passes over the cached states a request, for the tail and
+for the replay point before and after its command. Nothing runs per token.
 
 ### Branch points
 

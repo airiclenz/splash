@@ -72,23 +72,20 @@ TEST(StateWithoutACacheSlotGoesToDisk) {
   require(executor.restored == 64 && executor.prefillRows == 131 && events.starts.back() == 64 &&
               events.failedCount == 0,
           "the prefix was not restored from the disk state");
-  // A rolling checkpoint denied a cache slot goes to disk and stays there beside the replay state of the same prompt,
-  // as the prompt's last checkpoints: its tail at 7936, denied one inside its command, ends it there to go to disk
-  // beside the one at 4096. The replay point at 8192 so moves into the next command, which it ends too: two capture
-  // cuts.
+  // A rolling checkpoint denied a cache slot goes to disk and stays there beside the replay state of the same prompt.
+  // Both lie at commands' ends, and the tail between them is dropped: no command is cut.
   const uint64_t cuts = counters.captureCuts;
   bare.serve(request(4, std::vector<uint32_t>(2 * kPrefillCheckpointTokens + 1, 4)));
   counters = engine.snapshot();
-  require(counters.checkpointPublications == 2 && counters.checkpointPublicationFailures == 0 &&
-              counters.captureCuts == cuts + 2 && counters.diskStatePublications == 4 && executor.diskSnapshots == 4 &&
-              counters.resources.stateCache.checkpointEntries == 2 &&
+  require(counters.checkpointPublications == 1 && counters.checkpointPublicationFailures == 0 &&
+              counters.captureCuts == cuts && counters.diskStatePublications == 3 && executor.diskSnapshots == 3 &&
+              counters.resources.stateCache.checkpointEntries == 1 &&
               counters.resources.stateCache.checkpointRetirements == 0 && events.completedCount == 4 &&
               events.failedCount == 0,
           "the checkpoint did not go to disk and stay there");
 }
 
-// A state already on disk at the same block is deduplicated, not written again: the prompt's tail checkpoint and its
-// replay state are each written once.
+// A state already on disk at the same block is deduplicated, not written again.
 TEST(StateAlreadyOnDiskIsDeduplicated) {
   test::BareEngine bare(512);
   auto &[storage, pool, cache, executor, events, engine] = bare;
@@ -101,8 +98,8 @@ TEST(StateAlreadyOnDiskIsDeduplicated) {
   require(events.completedCount == 2 && events.failedCount == 0 && executor.prefillRows == 2 * prompt.size(),
           "both lanes did not compute the prompt");
   const auto counters = engine.snapshot();
-  require(executor.diskSnapshots == 2 && counters.diskStatePublications == 2 && counters.replayStatePublications == 1 &&
-              counters.checkpointPublications == 1 && counters.deduplicatedStatePublications == 2,
+  require(executor.diskSnapshots == 1 && counters.diskStatePublications == 1 && counters.replayStatePublications == 1 &&
+              counters.deduplicatedStatePublications == 1,
           "a state already on disk was counted as written");
 }
 
@@ -218,7 +215,7 @@ TEST(DiskCheckpointStaysUntilItsSuccessorIsPublished) {
 }
 
 // No checkpoint is planned within a prefill chunk of the replay boundary; one a chunk or more away is published, in RAM
-// or on disk, beside the replay state, and so is the tail checkpoint 256 before it when no checkpoint is.
+// or on disk, beside the replay state. The tail checkpoint, planned when none is, is dropped where RAM is denied.
 TEST(NoCheckpointWithinAChunkOfTheReplayBoundary) {
   const uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
   for (bool denyRam : {false, true}) {
@@ -231,11 +228,13 @@ TEST(NoCheckpointWithinAChunkOfTheReplayBoundary) {
       bare.serve(request(1, prompt));
       const auto counters = engine.snapshot();
       const std::vector<uint32_t> atCheckpoint(kPrefillCheckpointTokens + 1, 71);
+      const uint64_t kept = denyRam ? remaining >= chunk : 1;
       require((cache.probe(atCheckpoint, {}).cachedTokens() == kPrefillCheckpointTokens) == (remaining >= chunk) &&
-                  counters.checkpointPublications == 1 && counters.checkpointPublicationFailures == 0 &&
+                  counters.checkpointPublications == kept && counters.checkpointPublicationFailures == 0 &&
                   counters.replayStatePublications == 1 && counters.replayStatePublicationFailures == 0 &&
-                  executor.diskSnapshots == (denyRam ? 2 : 0) && counters.resources.stateCache.entries == 2 &&
-                  counters.resources.stateCache.checkpointEntries == 1 && events.completedCount == 1 &&
+                  executor.diskSnapshots == (denyRam ? 1 + kept : 0) &&
+                  counters.resources.stateCache.entries == 1 + kept &&
+                  counters.resources.stateCache.checkpointEntries == kept && events.completedCount == 1 &&
                   events.failedCount == 0,
               "a checkpoint within a chunk of the replay boundary was planned or the final state was lost");
       executor.restoreControl->ready = true;
@@ -246,8 +245,8 @@ TEST(NoCheckpointWithinAChunkOfTheReplayBoundary) {
   }
 }
 
-// A lane cancelled past a skipped near-final checkpoint resumes from the tail checkpoint beside the checkpoint before
-// it, in RAM or on disk.
+// A lane cancelled past a skipped near-final checkpoint resumes from its tail checkpoint in RAM, or on disk, where that
+// one is dropped, from the checkpoint before it.
 TEST(SkippedCheckpointKeepsPreviousRecoveryPoint) {
   for (bool disk : {false, true}) {
     test::BareEngine bare(512, 1);
@@ -255,33 +254,33 @@ TEST(SkippedCheckpointKeepsPreviousRecoveryPoint) {
     executor.deniedReservations = disk ? 1000 : 0;
     executor.tierStates();
     executor.restoreControl->promotionDenied = disk;
-    // Checkpoints at 4096 and the tail's at 7968, the replay point at 8224. On disk the tail, refused RAM, ends its
-    // command to be taken from the lane, which the next command takes past 8192.
+    // Checkpoints at 4096 and the tail's at 7968, the replay point at 8224.
     const std::vector<uint32_t> prompt(2 * kPrefillCheckpointTokens + 33, 73);
     const uint32_t tail = 2 * kPrefillCheckpointTokens + 32 - kTrimmedTailTokens;
-    const uint32_t cancelAt = disk ? tail : 2 * kPrefillCheckpointTokens;
+    const uint64_t kept = disk ? 1 : 2;
     engine.submit(request(1, prompt));
     for (uint32_t step = 0; step < 128; ++step) {
       static_cast<void>(engine.tick(step + 1));
-      if (!engine.commandInFlight() && executor.requests.at(1).position == cancelAt)
+      if (!engine.commandInFlight() && executor.requests.at(1).position == 2 * kPrefillCheckpointTokens)
         break;
     }
     const auto before = engine.snapshot();
-    require(!engine.commandInFlight() && executor.requests.at(1).position == cancelAt &&
+    require(!engine.commandInFlight() && executor.requests.at(1).position == 2 * kPrefillCheckpointTokens &&
                 std::none_of(executor.plans.at(1).boundaries.begin(), executor.plans.at(1).boundaries.end(),
                              [](const DraftBoundaryPlan &boundary) {
                                return boundary.boundary == 2 * kPrefillCheckpointTokens;
                              }) &&
-                before.checkpointPublications == 2 && before.checkpointPublicationFailures == 0 &&
-                before.resources.stateCache.checkpointEntries == 2 &&
-                before.resources.stateCache.checkpointRetirements == 0 && before.captureCuts == (disk ? 1 : 0) &&
-                executor.diskSnapshots == (disk ? 2 : 0),
+                before.checkpointPublications == kept && before.checkpointPublicationFailures == 0 &&
+                before.resources.stateCache.checkpointEntries == kept &&
+                before.resources.stateCache.checkpointRetirements == 0 && before.captureCuts == 0 &&
+                executor.diskSnapshots == (disk ? 1 : 0),
             "a near-final checkpoint was planned or replaced its predecessor");
     engine.cancel(1, 0.0);
     runUntilIdle(engine);
     bare.serve(request(2, prompt));
-    require(events.starts.back() == tail && engine.snapshot().cancelled == 1 && engine.snapshot().completed == 1 &&
-                events.failedCount == 0 && cache.snapshot().stateCache.checkpointEntries == 2,
+    require(events.starts.back() == (disk ? kPrefillCheckpointTokens : tail) && engine.snapshot().cancelled == 1 &&
+                engine.snapshot().completed == 1 && events.failedCount == 0 &&
+                cache.snapshot().stateCache.checkpointEntries == kept,
             "cancellation after a skipped checkpoint lost the earlier recovery point");
   }
 }
@@ -500,26 +499,6 @@ TEST(SecondaryPointMadeOrdinaryIsStillWrittenBehind) {
   require(writeBehind.snapshot().durable == 1 && writeBehind.snapshot().unneeded == 0 &&
               writeBehind.snapshot().waiting == 0,
           "a secondary point made ordinary was given up instead of written");
-}
-
-// While the one state write is in flight the SSD refuses another, so a tail checkpoint refused RAM inside its command
-// is dropped instead of ending the command for a write that cannot start.
-TEST(TailIsDroppedWhileAStateWriteIsInFlight) {
-  test::BareEngine bare(1024);
-  auto &[storage, pool, cache, executor, events, engine] = bare;
-  executor.deniedReservations = 1000;
-  executor.stateTier = std::make_shared<OffloadControl>();
-  bare.serve(request(1, std::vector<uint32_t>(65, 1)));
-  require(engine.snapshot().diskStatePublications == 1 && cache.stateWriting(),
-          "the first state's write did not stay in flight");
-  // Its replay point, at 64 of 65 tokens, ended its command to go to disk.
-  const uint64_t cuts = engine.snapshot().captureCuts;
-  // Its tail checkpoint at 7936 lies inside the command [6144, 8192), its checkpoint at 4096 and its replay point at
-  // 8192 at commands' ends.
-  bare.serve(request(2, std::vector<uint32_t>(2 * kPrefillCheckpointTokens + 1, 2)));
-  require(engine.snapshot().captureCuts == cuts && executor.prefillChunks.at(2) == 5 && events.completedCount == 2 &&
-              events.failedCount == 0,
-          "a tail the SSD could not take ended its command");
 }
 
 // A replay point is copied behind its request: a persistent tier's after its delay, a temporary tier's only on the
@@ -2030,6 +2009,42 @@ TEST(AHeadsKeptCheckpointIsNotWrittenBehind) {
               std::to_string(states.diskBytes) + " bytes on disk)");
   require(cache.stateResident(stateAtDepth(cache, prompt, kept)) && states.checkpointEntries == 1,
           "the head's kept checkpoint left RAM");
+}
+
+// While the SSD takes writes, a tail checkpoint refused RAM ends its command to go there from the lane. It is dropped
+// while the one state write is in flight, which refuses another, and where the SSD takes no more.
+TEST(TailRefusedRamGoesToTheDiskThatTakesItNow) {
+  enum class Disk { Free, Writing, Stopped };
+  for (const Disk disk : {Disk::Free, Disk::Writing, Disk::Stopped}) {
+    test::TestKvTier tier(true);
+    test::BareEngine bare(1024, kDefaultLanes, {}, &tier);
+    auto &[storage, pool, cache, executor, events, engine] = bare;
+    executor.deniedReservations = 1000;
+    executor.stateTier = disk == Disk::Writing ? std::make_shared<OffloadControl>() : OffloadControl::landing();
+    tier.writableFile = disk != Disk::Stopped;
+    bare.serve(request(1, std::vector<uint32_t>(65, 1)));
+    require(engine.snapshot().diskStatePublications == 1 && cache.stateWriting() == (disk == Disk::Writing),
+            "fixture: the first state's write did not start, or did not stay in flight");
+    const uint64_t cuts = engine.snapshot().captureCuts;
+    // Its tail checkpoint at 7936 lies inside the command [6144, 8192), its other states at commands' ends.
+    const std::vector<uint32_t> prompt(2 * kPrefillCheckpointTokens + 1, 2);
+    bare.serve(request(2, prompt));
+    const uint32_t tail = 2 * kPrefillCheckpointTokens - kTrimmedTailTokens;
+    const bool taken = disk == Disk::Free;
+    require((stateAtDepth(cache, prompt, tail) != 0) == taken && (engine.snapshot().captureCuts != cuts) == taken &&
+                executor.prefillChunks.at(2) == (taken ? 6U : 5U) && events.completedCount == 2 &&
+                events.failedCount == 0,
+            "a tail did not go to the disk that takes it, or ended its command for one that does not");
+    if (!taken)
+      continue;
+    // The next turn trims the prompt's last message and resumes from the tail on disk.
+    executor.restoreControl->ready = true;
+    std::vector<uint32_t> next(prompt.begin(), prompt.begin() + tail + 1);
+    next.resize(prompt.size(), 3);
+    bare.serve(request(3, next));
+    require(events.starts.back() == tail && events.completedCount == 3 && events.failedCount == 0,
+            "the next turn did not resume from the tail on disk");
+  }
 }
 
 } // namespace

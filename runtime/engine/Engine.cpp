@@ -1457,9 +1457,12 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       const bool gives = cache_.stateResident(held) && !cache_.stateWriting(held);
       if (!keeps && gives)
         static_cast<void>(retireCheckpoint(active));
-      // The tail checkpoint gives its buffers only once a whole optional ledger pass fell short.
-      const bool tailLast = keepsOwn && gives && active.latestCheckpointTail && !checkpointShared(active);
-      // A replay point first lets the ledger take a cheaper idle state.
+      // While the ledger serves tails, the tail gives its buffers only once the ledger has freed nothing for a tail's
+      // claim, as in reserveCaptures: the next turn may resume there. That claim takes no lane's recovery point, nor
+      // what a waiting prompt restores or nothing else brings back.
+      const bool tailLast = keepsOwn && gives && active.latestCheckpointTail && !checkpointShared(active) &&
+                            ledgerServesTails();
+      // A replay point first lets the ledger take a cheaper idle state, but never to spare a tail.
       bool spared = false;
       const auto attempt = [&] {
         state = model_.snapshot(active.request.id);
@@ -1467,21 +1470,28 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
         if (!state && keepsOwn && gives && !tailLast && active.latestCheckpoint && !checkpointShared(active) &&
             !cache_.holdsSpare()) {
           const Need refusal = governor().need(active.claim.id);
-          spared = !spared && replay && refusal.bytes && !refusal.hostRefused && uncontended(active.request.id) &&
+          spared = !spared && replay && !active.latestCheckpointTail && refusal.bytes && !refusal.hostRefused &&
+                   uncontended(active.request.id) &&
                    cache_.cheaperIdlePoint(active.request.id, active.latestCheckpoint.kvBlock);
           if (!spared && retireCheckpoint(active))
             state = model_.snapshot(active.request.id);
         }
         return StateBuffers{.ok = state != nullptr};
       };
-      const ClaimSpec claim = stateClaim(active, {objective.tokens, checkpoint || tailLast}, false);
-      recycled = allocate(attempt, claim, Refusal::Settled).freed && state;
-      if (spared && !state)
+      const ClaimSpec claim = stateClaim(active, objective, false);
+      if (tailLast) {
+        const ClaimSpec beside = stateClaim(active, {.disposable = true, .tail = true}, false);
+        recycled = allocate(attempt, beside, Refusal::SettledOnce).freed && state;
+        if (!state) {
+          const std::vector<CompositeStateLease> pins = pinRecoveryPoints();
+          recycled = allocate(attempt, beside, Refusal::Settled).freed && state;
+        }
+      } else {
+        // A tail refused in reserveCaptures only tries again.
+        recycled = allocate(attempt, claim, tail ? Refusal::SettledOnce : Refusal::Settled).freed && state;
+      }
+      if (!state && (spared || (tailLast && retireCheckpoint(active))))
         static_cast<void>(allocate(attempt, claim, Refusal::SettledOnce));
-      // One that the ledger wrote to the SSD stays there.
-      if (!state && tailLast && cache_.stateResident(held) && !cache_.stateWriting(held) &&
-          !checkpointShared(active) && retireCheckpoint(active))
-        static_cast<void>(allocate(attempt, stateClaim(active, objective, false), Refusal::SettledOnce));
     }
     if (state) {
       cache_.publishCompositeState(block, std::move(state), checkpoint, active.request.id);

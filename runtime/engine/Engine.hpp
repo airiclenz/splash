@@ -592,6 +592,13 @@ private:
   // A reader pins the lane's recovery point, so no later checkpoint is published meanwhile.
   [[nodiscard]] bool checkpointPinned(const Request &request) const;
   [[nodiscard]] bool retireCheckpoint(Request &request);
+  // Whether the SSD takes K/V and states now: the ledger may then make room for a tail checkpoint. What it frees would
+  // else be lost, which costs other conversations more than the tail saves.
+  [[nodiscard]] bool ledgerServesTails() const noexcept {
+    return cache_.takesCacheWrites() && model_.canSnapshotToDisk();
+  }
+  // While the leases live, no reclaim takes a resident lane's recovery point.
+  [[nodiscard]] std::vector<CompositeStateLease> pinRecoveryPoints();
   // Also counts the tokens of blocks found cached, which the next command reads.
   void publishCommittedBlocks(Request &request, uint32_t committedTokens);
   // Publishes the states the command captured, and at its end one without buffers, taken from the lane.
