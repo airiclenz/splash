@@ -1454,8 +1454,7 @@ def _native_command(
     """The engine's command line. A relaunch passes the first engine's context, which an
     automatic one might not match, and the GPU share that was set last. One after a
     display-stall abort runs `prefill_bound_ms` per `prefill_bound_scope`
-    (_shorter_prefill_after_display_stall), which the engine applies down to the Neural
-    Engine FFN split's least rows."""
+    (_shorter_prefill_after_display_stall)."""
     if gpu_share is not None:
         args = argparse.Namespace(**{**vars(args), "gpu_share": gpu_share})
     if prefill_bound_ms is None:
@@ -1532,8 +1531,7 @@ def _shorter_prefill_after_display_stall(
         else:
             bound = max(PREFILL_BOUND_FLOOR_MS, bound // 2)
         print_status(
-            f"Prefill bound · {bound} ms per {scope} after a macOS display-stall "
-            "abort, down to the Neural Engine split's least rows",
+            f"Prefill bound · {bound} ms per {scope} after a macOS display-stall abort",
             error=True,
         )
         if save is not None:

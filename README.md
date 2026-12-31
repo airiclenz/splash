@@ -176,7 +176,7 @@ Nano support up to 1,048,576 tokens when memory permits. To override a setting, 
 | `--language-only` | Skip vision and serve text only. |
 | `--kv-format` | INT8 (default), BF16, or [4-bit](docs/server.md#kv-cache-precision). |
 | `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
-| `--prefill-bound-ms 1000` | On M1/M2, the longest prefill GPU command buffer. Default: 2000 ms (`SPLASH_PREFILL_BOUND_MS`), so that macOS does not abort a long prompt for stalling the display (`ImpactingInteractivity`). After such an abort the engine bounds whole commands, then halves the bound on each later one, down to 500 ms, and [later starts keep it](docs/server.md#prefill-bound-m1m2). `--prefill-mode full` disables the bound. `/status` reports it as `scheduler.prefill_bound_ms`. |
+| `--prefill-bound-ms 1000` | On M1/M2, the longest prefill GPU command buffer. Default: 2000 ms (`SPLASH_PREFILL_BOUND_MS`), so that macOS does not abort a long prompt for stalling the display (`ImpactingInteractivity`). After such an abort the engine bounds whole commands, then halves the bound on each later one, down to 500 ms, and [later starts keep it](docs/server.md#prefill-bound-m1m2). At 2000 ms or more, a command run while nothing decodes keeps at least the rows the Neural Engine split needs; a lower bound or `--disable-ane` removes that floor. `--prefill-mode full` disables the bound. `/status` reports it as `scheduler.prefill_bound_ms`. |
 | `--cached-states exact` | Cache recurrent states unquantized. Default: INT8. |
 | `--activations bf16` | Use BF16 activations. |
 | `--disable-ane` | Prefill on the GPU alone. |

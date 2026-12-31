@@ -59,9 +59,9 @@ struct EngineConfig final {
   // Host RGB for pending starts: one limit for Foreground, another for all other requests.
   uint64_t pixelStagingBytes = kImageStagingBytes;
   SchedulerConfig scheduling;
-  // SchedulerConfig::isolatedBoundMilliseconds: keep isolated prefill commands,
-  // down to the model's least rows, short enough that macOS does not abort them
-  // for starving the display;
+  // SchedulerConfig::isolatedBoundMilliseconds: keep isolated prefill commands
+  // short enough that macOS does not abort them for starving the display, though
+  // from the default up never below the model's least rows;
   // kUnboundedPrefillCommand runs whole chunks.
   double prefillCommandMilliseconds = kDefaultPrefillCommandMilliseconds;
   // Whether that bound holds each command buffer of a prefill command

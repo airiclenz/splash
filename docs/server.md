@@ -289,9 +289,10 @@ for this Mac model and macOS version, and later starts begin from it unless they
 set `--prefill-bound-ms` or `--prefill-bound-scope` (or their variables). Delete the
 file to reset it. `/status` reports the bound as `scheduler.prefill_bound_ms`.
 
-A command never holds fewer rows than the [Neural Engine
-split](internals.md#neural-engine-prefill) needs (256 on an M2 Pro with Qwen3.8-27B),
-so it may run past the bound; `--disable-ane` removes that floor.
+At a bound of 2000 ms or more, a command run while nothing decodes never holds fewer
+rows than the [Neural Engine split](internals.md#neural-engine-prefill) needs (256 on
+an M2 Pro with Qwen3.8-27B), so it may run past the bound. A lower bound, as after a
+second abort, or `--disable-ane` removes that floor.
 
 ### Network and authentication
 

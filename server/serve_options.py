@@ -1205,10 +1205,10 @@ SERVE_OPTIONS = (
             "SPLASH_PREFILL_BOUND_MS, the bound an earlier macOS display-stall "
             f"abort taught this Mac, or {PREFILL_BOUND_DEFAULT_MS}); halved after "
             "each such abort once the bound holds whole commands, and kept for "
-            "later starts that give neither prefill bound option; a command "
-            "never drops below the Neural Engine FFN split's calibrated least "
-            "rows, rounded up to the tail alignment, whatever the bound "
-            "(--disable-ane removes that floor)",
+            "later starts that give neither prefill bound option; "
+            f"at {PREFILL_BOUND_DEFAULT_MS} or more a command run while nothing decodes "
+            "keeps the Neural Engine split's least rows (a lower bound or --disable-ane "
+            "removes that floor)",
         ),
         environment="SPLASH_PREFILL_BOUND_MS",
         apple7_or_8_only=True,
